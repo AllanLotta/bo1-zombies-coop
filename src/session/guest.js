@@ -27,6 +27,7 @@ export const guestQport = (seat) => 1000 + 10000 * (seat - 1) + 1 + Math.floor(M
 
 /** Opens the host's map on this page if it is not the one already open. */
 export function followHostMap(session) {
+  if (session.lan) return; // LAN mode already navigates to the offer's map before creating the WebRTC peer
   const info = session.hostInfo;
   if (!info?.slug || session.engine) return;
   const guns = info.guns === "cs" ? "cs" : "classic";
@@ -37,7 +38,7 @@ export function followHostMap(session) {
 
 /** Called right before the engine starts: waits for the host's map details and copies its game settings. */
 export async function prepareGuest(session, Module, args) {
-  const info = await until(() => (session.hostInfo?.zone ? session.hostInfo : null), 30000);
+  const info = await until(() => (session.hostInfo?.zone ? session.hostInfo : null), session.lan ? 300000 : 30000);
   if (!info) throw new Error("hostNoAnswer");
   if (info.hash && info.hash !== session.hash) throw new Error("versionMismatch");
   const zone = devmapZone(args);

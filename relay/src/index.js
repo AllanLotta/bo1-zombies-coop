@@ -51,6 +51,22 @@ export default {
       }
     }
 
+    if (url.pathname === "/v1/lan") {
+      if (!originAllowed(request, env)) return json({ error: "origin_not_allowed" }, 403, cors);
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return json({ error: "websocket_upgrade_required" }, 426, cors);
+      const ip = request.headers.get("CF-Connecting-IP") ?? "local";
+      const hash = await sha256Hex(`lan-v1:${ip}`);
+      const headers = new Headers(request.headers);
+      headers.set("x-lan", "1");
+      const stub = env.ROOM_RELAY.get(env.ROOM_RELAY.idFromName(`lan:${hash}`));
+      try {
+        return await stub.fetch(new Request(request, { headers }));
+      } catch (error) {
+        if (!overQuota(error)) throw error;
+        return refuseOverQuota();
+      }
+    }
+
     const room = roomFromPath(url.pathname);
     if (!room) return json({ error: "not_found" }, 404, cors);
     if (!originAllowed(request, env)) return json({ error: "origin_not_allowed" }, 403, cors);
@@ -79,6 +95,11 @@ export default {
 
 // Cloudflare's free plan stops Durable Objects for the rest of the UTC day once the daily allowance is used up.
 const overQuota = (error) => /exceeded allowed volume|free tier|daily/i.test(String(error?.message ?? error));
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
 
 function nextUtcMidnight() {
   const now = new Date();

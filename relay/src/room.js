@@ -15,6 +15,7 @@ import {
   parseControl,
 } from "./protocol.js";
 import { json } from "./http.js";
+import { acceptLanPeer, onLanLeave, onLanMessage } from "./lan.js";
 import { UsageTally } from "./usage.js";
 
 const CLOSE = { replaced: 4001, protocol: 4003, full: 4004, tooBig: 1009 };
@@ -41,6 +42,10 @@ export class RoomRelay extends DurableObject {
   }
 
   async fetch(request) {
+    if (request.headers.get("x-lan") === "1") {
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return json({ error: "websocket_upgrade_required" }, 426);
+      return acceptLanPeer(this, request);
+    }
     const room = request.headers.get("x-room");
     const role = request.headers.get("x-role");
     const guestId = request.headers.get("x-guest-id");
@@ -107,6 +112,10 @@ export class RoomRelay extends DurableObject {
   webSocketMessage(socket, payload) {
     this.tally.add(1, 0);
     const info = socket.deserializeAttachment();
+    if (info?.lan) {
+      onLanMessage(this, socket, info, payload);
+      return;
+    }
     if (!info || !ROLES.includes(info.role)) {
       this.close(socket, CLOSE.protocol, "Unknown connection");
       return;
@@ -182,6 +191,10 @@ export class RoomRelay extends DurableObject {
     this.buckets.delete(socket);
     this.tally.flush();
     const info = socket.deserializeAttachment();
+    if (info?.lan) {
+      onLanLeave(this, socket, info);
+      return;
+    }
     if (!info || !ROLES.includes(info.role)) return;
     // A socket replaced by a newer one leaves while its successor is already open: nobody needs to hear about it.
     if (info.role === "host") {

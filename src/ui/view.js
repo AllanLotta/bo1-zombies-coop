@@ -47,13 +47,42 @@ export function view(session) {
     players: roster.map((p) => ({ n: p.n, on: CONNECTED.includes(p.status) })),
     texts: [session.paused ? T.chip.paused : ping, ...(session.gamepad?.status === "active" ? ["\u{1F3AE}"] : [])],
   };
-  return { chip, tagline: `${T.room} ${session.room}`, blocks, compact: playing && !session.error, pill };
+  return { chip, tagline: session.lan ? T.lanTagline : `${T.room} ${session.room}`, blocks, compact: playing && !session.error, pill };
 }
 
 function soloView(session, blocks, playing) {
+  if (session.lanInvite) {
+    const inv = session.lanInvite;
+    const who = cleanName(inv.fromName) || T.lanAnonymous;
+    const map = inv.slug ? MAP_NAMES[inv.slug] ?? inv.slug : null;
+    blocks.push({
+      kind: "callout",
+      tone: "ok",
+      text: T.lanInviteFrom(who, map),
+      buttons: [
+        { act: "lanAcceptInvite", label: T.lanAccept, style: "primary" },
+        { act: "lanDeclineInvite", label: T.lanDecline, style: "ghost" },
+      ],
+    });
+  }
+  const nearbyHosts = (session.lanPeers ?? []).filter((p) => p.role === "host" && p.slug && p.freeSeats > 0);
+  if (nearbyHosts.length) {
+    blocks.push({ kind: "label", text: T.lanNearbyHosts });
+    for (const h of nearbyHosts) {
+      const who = cleanName(h.name) || T.lanAnonymous;
+      const map = MAP_NAMES[h.slug] ?? h.slug;
+      blocks.push({ kind: "buttons", buttons: [{ act: "lanJoinNearby", arg: h.id, label: T.lanJoinNearbyBtn(who, map), style: "primary" }] });
+    }
+  }
   blocks.push({ kind: "text", cls: "muted", text: T.intro });
-  blocks.push({ kind: "buttons", buttons: [{ act: "host", label: T.host, style: "primary" }] });
-  blocks.push({ kind: "input", label: T.joinLabel, field: "join", placeholder: T.joinPlaceholder, act: "join", button: T.join });
+  blocks.push({
+    kind: "buttons",
+    buttons: [
+      { act: "host", label: T.host, style: "primary" },
+      { act: "hostLan", label: T.lanHostShort },
+    ],
+  });
+  blocks.push({ kind: "input", label: T.joinLabel, field: "join", placeholder: T.joinPlaceholderAny, act: "join", button: T.join });
   if (onSharedRelay(session)) blocks.push({ kind: "callout", tone: "info", text: T.relayPitch, buttons: relayButtons() });
   if (session.engine) blocks.push(funSection(session));
   blocks.push(settingsSection(session, false));
@@ -61,34 +90,90 @@ function soloView(session, blocks, playing) {
   return { chip: { text: T.chip.solo }, tagline: T.tagline, blocks, compact: playing && !session.error && !session.notice, pill };
 }
 
+function lanCodePreview(code) {
+  if (!code) return "";
+  return code.length > 26 ? `${code.slice(0, 14)}…${code.slice(-8)}` : code;
+}
+
+function lanHostBlocks(session, blocks, freeSeats, mapSlug) {
+  const peer = session.lanPeer;
+  const pending = peer?.pendingOffer?.();
+  if (!mapSlug) {
+    blocks.push({ kind: "callout", tone: "info", text: T.lanPickMapFirst });
+    return;
+  }
+  if (!pending) {
+    const nextSeat = peer?.nextFreeSeat?.() ?? 0;
+    if (nextSeat && freeSeats > 0) {
+      const nearbyIdle = (session.lanPeers ?? []).filter((p) => p.role !== "host");
+      if (nearbyIdle.length) {
+        blocks.push({ kind: "label", text: T.lanNearbyPlayers });
+        for (const p of nearbyIdle) {
+          const who = cleanName(p.name) || T.lanAnonymous;
+          blocks.push({ kind: "buttons", buttons: [{ act: "lanInvitePeer", arg: p.id, label: T.lanInviteBtn(who), style: "primary" }] });
+        }
+      }
+      blocks.push({ kind: "buttons", buttons: [{ act: "lanAddPlayer", label: T.lanAddPlayer(nextSeat + 1), style: nearbyIdle.length ? "" : "primary" }] });
+    }
+    return;
+  }
+  if (pending.state === "gathering") {
+    blocks.push({ kind: "callout", tone: "wait", text: T.lanGathering });
+    return;
+  }
+  if (pending.state === "offering") {
+    const copied = Date.now() - session.copiedLanAt < COPIED_MS;
+    blocks.push({
+      kind: "room",
+      label: T.lanOfferTitle(pending.seat + 1),
+      aside: T.lanDirectTitle,
+      code: lanCodePreview(pending.offerCode),
+      buttons: [
+        { act: "lanCopyOffer", label: copied ? T.copied : T.lanCopyOffer, style: copied ? "done" : "primary" },
+        { act: "lanCancelOffer", label: T.cancel, style: "ghost" },
+      ],
+    });
+    blocks.push({ kind: "input", label: T.lanAnswerInputLabel, field: "lanAnswer", placeholder: T.lanAnswerPlaceholder, act: "lanAcceptAnswer", button: T.lanConnect, style: "primary" });
+    return;
+  }
+  if (pending.state === "connecting") {
+    blocks.push({ kind: "callout", tone: "wait", text: T.lanConnecting, buttons: [{ act: "lanCancelOffer", label: T.cancel, style: "ghost" }] });
+  }
+}
+
 function hostSection(session, blocks, roster, screen) {
   const freeSeats = roster.filter((p) => p.status === "free").length;
   const onTheWay = roster.some((p) => !p.host && ON_THE_WAY.includes(p.status));
+  const mapSlug = MAP_SLUGS[session.zone ?? currentZone()] ?? currentSlug();
   const mapOpen = Boolean(session.engine) || screen === "loading" || screen === "download";
   const step = screen === "playing" ? 3 : screen === "ready" ? 2 : mapOpen ? 1 : 0;
 
-  const linkCopied = Date.now() - session.copiedLinkAt < COPIED_MS;
-  const codeCopied = Date.now() - session.copiedCodeAt < COPIED_MS;
-  blocks.push({
-    kind: "room",
-    label: T.room,
-    aside: T.inviteAside(freeSeats),
-    code: session.room,
-    buttons: [
-      { act: "copyLink", label: linkCopied ? T.copied : T.copy, style: linkCopied ? "done" : "primary" },
-      { act: "copyCode", label: codeCopied ? T.copied : T.copyCode, style: codeCopied ? "done" : "" },
-    ],
-  });
+  if (session.lan) {
+    lanHostBlocks(session, blocks, freeSeats, mapSlug);
+  } else {
+    const linkCopied = Date.now() - session.copiedLinkAt < COPIED_MS;
+    const codeCopied = Date.now() - session.copiedCodeAt < COPIED_MS;
+    blocks.push({
+      kind: "room",
+      label: T.room,
+      aside: T.inviteAside(freeSeats),
+      code: session.room,
+      buttons: [
+        { act: "copyLink", label: linkCopied ? T.copied : T.copy, style: linkCopied ? "done" : "primary" },
+        { act: "copyCode", label: codeCopied ? T.copied : T.copyCode, style: codeCopied ? "done" : "" },
+      ],
+    });
+  }
   blocks.push({ kind: "steps", steps: T.stepsHost, current: step });
 
-  if (!mapOpen) blocks.push({ kind: "callout", tone: "info", text: T.pickMap });
+  if (!mapOpen && !session.lan) blocks.push({ kind: "callout", tone: "info", text: T.pickMap });
   else if (session.gate) blocks.push({ kind: "callout", tone: "wait", text: T.gate, buttons: [{ act: "startNow", label: T.startNow }] });
   else if (screen === "ready" && !onTheWay && roster.some((p) => !p.host && p.status === "ready")) blocks.push({ kind: "callout", tone: "ok", text: T.allIn });
   else if (onTheWay && screen === "playing") blocks.push({ kind: "callout", tone: "info", text: T.latecomers });
   if (session.paused) blocks.push({ kind: "callout", tone: "wait", text: session.menuOpen ? T.pausedYou : T.pausedBy });
-  if (onSharedRelay(session) && screen !== "playing") blocks.push({ kind: "callout", tone: "info", text: T.relayPitchHost, buttons: relayButtons() });
+  if (!session.lan && onSharedRelay(session) && screen !== "playing") blocks.push({ kind: "callout", tone: "info", text: T.relayPitchHost, buttons: relayButtons() });
 
-  blocks.push(mapBlock(MAP_SLUGS[session.zone ?? currentZone()] ?? null, currentHorde(), T.mapSubHost));
+  blocks.push(mapBlock(mapSlug ?? null, currentHorde(), T.mapSubHost));
 
   if (session.error) return { text: T.chip.error, tone: "bad" };
   if (session.paused) return { text: T.chip.paused, tone: "wait" };
@@ -106,8 +191,26 @@ function guestSection(session, blocks, screen) {
   if (phase === "joining-room" && session.hostInfo?.slug) step = 1;
   if (!failed) session.lastStep = step;
 
-  if (session.inviteRelay && session.inviteRelay !== session.relay) {
+  if (!session.lan && session.inviteRelay && session.inviteRelay !== session.relay) {
     blocks.push({ kind: "callout", tone: "wait", text: T.otherRelay(new URL(session.inviteRelay).hostname), buttons: [{ act: "useInviteRelay", label: T.useRelay, style: "primary" }] });
+  }
+  if (session.lan) {
+    const peer = session.lanPeer;
+    if (peer?.state === "gathering") {
+      blocks.push({ kind: "callout", tone: "wait", text: T.lanGathering });
+    } else if (peer?.state === "answering" && peer.answerCode) {
+      const copied = Date.now() - session.copiedLanAt < COPIED_MS;
+      blocks.push({
+        kind: "room",
+        label: T.lanGuestAnswerTitle,
+        aside: T.lanDirectTitle,
+        code: lanCodePreview(peer.answerCode),
+        buttons: [{ act: "lanCopyAnswer", label: copied ? T.copied : T.lanCopyAnswer, style: copied ? "done" : "primary" }],
+      });
+      blocks.push({ kind: "callout", tone: "info", text: T.lanGuestAnswerHelp });
+    } else if (!peer || peer.state === "idle" || peer.state === "closed") {
+      blocks.push({ kind: "input", label: T.lanGuestPasteTitle, field: "joinLan", placeholder: T.lanJoinPlaceholder, act: "joinLan", button: T.lanJoin });
+    }
   }
   blocks.push({ kind: "steps", steps: T.stepsGuest, current: step, fail: failed });
 
@@ -187,14 +290,21 @@ function mapBlock(slug, horde, sub) {
 function settingsSection(session, inRoom) {
   const blocks = [{ kind: "input", label: T.yourName, field: "name", placeholder: T.namePlaceholder, act: "saveName", button: T.save, value: session.name, maxLength: 16 }];
   if (inRoom) {
-    const items = [
-      [T.relay, T.relayState[session.socket] ?? T.relayState.idle, session.socket === "open" ? "" : "error"],
-      [T.ping, session.stats?.rtt != null ? `${Math.round(session.stats.rtt)} ms` : "–"],
-    ];
+    const items = session.lan
+      ? [
+          [T.connection, T.lanTransport],
+          [T.ping, session.stats?.rtt != null ? `${Math.round(session.stats.rtt)} ms` : "–"],
+        ]
+      : [
+          [T.relay, T.relayState[session.socket] ?? T.relayState.idle, session.socket === "open" ? "" : "error"],
+          [T.ping, session.stats?.rtt != null ? `${Math.round(session.stats.rtt)} ms` : "–"],
+        ];
     if (session.stats?.lost) items.push([T.dropped, String(session.stats.lost)]);
     blocks.push({ kind: "kv", items });
   }
-  blocks.push(...controllerBlocks(session), ...relayBlocks(session), { kind: "credits", text: T.credits });
+  blocks.push(...controllerBlocks(session));
+  if (!session.lan) blocks.push(...relayBlocks(session));
+  blocks.push({ kind: "credits", text: T.credits });
   return { kind: "section", title: T.settings, act: "settings", open: session.showSettings, blocks };
 }
 
