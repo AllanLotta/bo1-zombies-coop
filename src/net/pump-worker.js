@@ -15,6 +15,7 @@ const PING_MS = 2000;
 
 const state = {
   role: null,
+  lan: false,
   url: null,
   socket: null,
   closed: false,
@@ -39,9 +40,21 @@ self.onmessage = ({ data: message }) => {
   switch (message.type) {
     case "connect":
       state.role = message.role;
+      state.lan = false;
       state.url = relaySocketUrl(message.relay, message.room, message.role, message.guestId);
       open();
       loop();
+      break;
+    case "connect-lan":
+      state.role = message.role;
+      state.lan = true;
+      loop();
+      break;
+    case "rx-bin":
+      onBinary(message.data);
+      break;
+    case "rx-text":
+      onText(message.text);
       break;
     case "attach":
       state.readers = message.reads.map(({ seat, base }) => ({ seat, queue: new QueueReader(message.buffer, message.loopback, base, { consume: true }) }));
@@ -149,6 +162,10 @@ function onText(text) {
 }
 
 function sendText(message) {
+  if (state.lan) {
+    post({ type: "tx-text", message });
+    return true;
+  }
   if (state.socket?.readyState !== WebSocket.OPEN) return false;
   state.socket.send(JSON.stringify(message));
   return true;
@@ -157,7 +174,7 @@ function sendText(message) {
 function flush(now) {
   if (!state.outbox.length) return;
   const socket = state.socket;
-  if (socket?.readyState !== WebSocket.OPEN) {
+  if (!state.lan && socket?.readyState !== WebSocket.OPEN) {
     state.stats.dropped += state.outbox.length;
   } else {
     const seats = hosting();
@@ -166,7 +183,9 @@ function flush(now) {
     let size = 4;
     const send = () => {
       if (!batch.length) return;
-      socket.send(seats ? encodeSeatPackets(batch) : encodePackets(batch.map((item) => item.packet)));
+      const encoded = seats ? encodeSeatPackets(batch) : encodePackets(batch.map((item) => item.packet));
+      if (state.lan) self.postMessage({ type: "tx-bin", data: encoded.buffer }, [encoded.buffer]);
+      else socket.send(encoded);
       state.stats.framesOut += 1;
       batch = [];
       size = 4;

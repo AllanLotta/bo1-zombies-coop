@@ -1,9 +1,12 @@
 // BO1 Zombies Co-op 2.2.2 for vel.gg. Built from src/ with scripts/build.mjs; edit the sources, not this file.
 (() => {
   // relay/src/protocol.js
+  var PROTOCOL_VERSION = 3;
   var ROLES = Object.freeze(["host", "guest"]);
   var RELAY_MESSAGE_TYPES = Object.freeze(["welcome", "peer", "error"]);
   var MAX_GUESTS = 3;
+  var MAX_BINARY_BYTES = 65536;
+  var MAX_PACKET_BYTES = 1264;
   var GUEST_ID_PATTERN = /^[a-z0-9]{8,32}$/;
   var CODE_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz";
   var ROOM_CODE_LENGTH = 16;
@@ -26,6 +29,57 @@
     if (compact.length !== ROOM_CODE_LENGTH || [...compact].some((c) => !CODE_ALPHABET.includes(c))) return null;
     return compact.match(/.{4}/g).join("-");
   }
+  var BATCH_VERSION = 1;
+  var KIND_PACKETS = 1;
+  var KIND_SEAT_PACKETS = 2;
+  function writeBatch(kind, items, seatOf, packetOf) {
+    const header = kind === KIND_SEAT_PACKETS ? 3 : 2;
+    let size = 4;
+    for (const item of items) size += header + packetOf(item).byteLength;
+    if (items.length > 65535 || size > MAX_BINARY_BYTES) throw new RangeError("packet batch too large");
+    const out = new Uint8Array(size);
+    const view2 = new DataView(out.buffer);
+    out[0] = BATCH_VERSION;
+    out[1] = kind;
+    view2.setUint16(2, items.length, true);
+    let at = 4;
+    for (const item of items) {
+      const packet = packetOf(item);
+      if (packet.byteLength > MAX_PACKET_BYTES) throw new RangeError("packet too large");
+      if (kind === KIND_SEAT_PACKETS) out[at++] = seatOf(item);
+      view2.setUint16(at, packet.byteLength, true);
+      out.set(packet, at + 2);
+      at += 2 + packet.byteLength;
+    }
+    return out;
+  }
+  function readBatch(kind, data) {
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytes.byteLength < 4 || bytes[0] !== BATCH_VERSION || bytes[1] !== kind) return null;
+    const view2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const count = view2.getUint16(2, true);
+    const items = [];
+    let at = 4;
+    for (let i = 0; i < count; i += 1) {
+      let seat = 0;
+      if (kind === KIND_SEAT_PACKETS) {
+        if (at + 1 > bytes.byteLength) return null;
+        seat = bytes[at++];
+        if (seat < 1 || seat > MAX_GUESTS) return null;
+      }
+      if (at + 2 > bytes.byteLength) return null;
+      const length = view2.getUint16(at, true);
+      at += 2;
+      if (length > MAX_PACKET_BYTES || at + length > bytes.byteLength) return null;
+      items.push({ seat, packet: bytes.subarray(at, at + length) });
+      at += length;
+    }
+    return at === bytes.byteLength ? items : null;
+  }
+  var encodePackets = (packets) => writeBatch(KIND_PACKETS, packets, null, (p) => p);
+  var decodePackets = (data) => readBatch(KIND_PACKETS, data)?.map((item) => item.packet) ?? null;
+  var encodeSeatPackets = (items) => writeBatch(KIND_SEAT_PACKETS, items, (i) => i.seat, (i) => i.packet);
+  var decodeSeatPackets = (data) => readBatch(KIND_SEAT_PACKETS, data);
 
   // src/engine/builds.js
   var BUILDS = {
@@ -578,17 +632,597 @@
     }
   };
 
+  // src/net/lan-code.js
+  var OFFER_PREFIX = "LANO1-";
+  var ANSWER_PREFIX = "LANA1-";
+  function toBase64Url(bytes) {
+    let binary = "";
+    const chunk = 32768;
+    for (let i = 0; i < bytes.length; i += chunk) binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function fromBase64Url(text) {
+    const padded = text.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - text.length % 4) % 4);
+    const binary = atob(padded);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+    return out;
+  }
+  async function pipeStream(bytes, stream) {
+    const writer = stream.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    const chunks = [];
+    const reader = stream.readable.getReader();
+    let total = 0;
+    for (; ; ) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+    const out = new Uint8Array(total);
+    let at = 0;
+    for (const c of chunks) {
+      out.set(c, at);
+      at += c.byteLength;
+    }
+    return out;
+  }
+  function cleanLanCode(text) {
+    return typeof text === "string" ? text.replace(/\s+/g, "") : "";
+  }
+  function isLanOffer(text) {
+    return cleanLanCode(text).startsWith(OFFER_PREFIX);
+  }
+  async function encodeLanOffer({ seat, slug, horde, guns, sdp }) {
+    const payload = { t: "o", s: seat, m: slug ?? "", h: horde ? 1 : 0, g: guns === "cs" ? "cs" : "classic", d: sdp };
+    const raw = new TextEncoder().encode(JSON.stringify(payload));
+    const compressed = await pipeStream(raw, new CompressionStream("deflate-raw"));
+    return OFFER_PREFIX + toBase64Url(compressed);
+  }
+  async function encodeLanAnswer({ seat, sdp }) {
+    const payload = { t: "a", s: seat, d: sdp };
+    const raw = new TextEncoder().encode(JSON.stringify(payload));
+    const compressed = await pipeStream(raw, new CompressionStream("deflate-raw"));
+    return ANSWER_PREFIX + toBase64Url(compressed);
+  }
+  async function decodeLanCode(input) {
+    const cleaned = cleanLanCode(input);
+    let expected;
+    let body;
+    if (cleaned.startsWith(OFFER_PREFIX)) {
+      expected = "o";
+      body = cleaned.slice(OFFER_PREFIX.length);
+    } else if (cleaned.startsWith(ANSWER_PREFIX)) {
+      expected = "a";
+      body = cleaned.slice(ANSWER_PREFIX.length);
+    } else {
+      return null;
+    }
+    try {
+      const compressed = fromBase64Url(body);
+      const raw = await pipeStream(compressed, new DecompressionStream("deflate-raw"));
+      const data = JSON.parse(new TextDecoder().decode(raw));
+      if (!data || typeof data !== "object" || data.t !== expected) return null;
+      if (!Number.isInteger(data.s) || data.s < 1 || data.s > MAX_GUESTS) return null;
+      if (typeof data.d !== "string" || !data.d.includes("v=0")) return null;
+      if (expected === "o") {
+        return {
+          kind: "offer",
+          seat: data.s,
+          slug: typeof data.m === "string" && data.m ? data.m : null,
+          horde: Boolean(data.h),
+          guns: data.g === "cs" ? "cs" : "classic",
+          sdp: data.d
+        };
+      }
+      return { kind: "answer", seat: data.s, sdp: data.d };
+    } catch {
+      return null;
+    }
+  }
+
+  // src/net/lan-discovery.js
+  var PEER_ID_KEY = "bo1coop:lanPeerId";
+  function lanPeerId() {
+    try {
+      let id = sessionStorage.getItem(PEER_ID_KEY);
+      if (!id) {
+        id = createGuestId();
+        sessionStorage.setItem(PEER_ID_KEY, id);
+      }
+      return id;
+    } catch {
+      return createGuestId();
+    }
+  }
+  function lanSocketUrl(relayBase, params) {
+    const url = new URL(relayBase);
+    url.protocol = url.protocol === "http:" || url.protocol === "ws:" ? "ws:" : "wss:";
+    url.pathname = "/v1/lan";
+    url.search = new URLSearchParams(params).toString();
+    return url.toString();
+  }
+  var LanDiscovery = class {
+    constructor({ relay, id, meta, onPeers, onSignal, onJoinRequest }) {
+      this.relay = relay;
+      this.id = id;
+      this.meta = meta;
+      this.onPeers = onPeers ?? (() => {
+      });
+      this.onSignal = onSignal ?? (() => {
+      });
+      this.onJoinRequest = onJoinRequest ?? (() => {
+      });
+      this.socket = null;
+      this.peers = [];
+      this.state = "idle";
+      this.everOpened = false;
+      this.closed = false;
+      this.retries = 0;
+      this.lastMetaKey = "";
+      this.pendingSends = [];
+    }
+    start() {
+      if (this.closed || this.socket) return;
+      this.open();
+    }
+    open() {
+      if (this.closed) return;
+      this.state = "connecting";
+      let socket;
+      try {
+        const m = this.meta();
+        socket = new WebSocket(
+          lanSocketUrl(this.relay, {
+            id: this.id,
+            name: m.name ?? "",
+            role: m.role ?? "idle",
+            slug: m.slug ?? "",
+            horde: m.horde ? "1" : "0",
+            guns: m.guns ?? "classic",
+            free: String(m.freeSeats ?? 0)
+          })
+        );
+      } catch {
+        this.state = "unsupported";
+        return;
+      }
+      this.socket = socket;
+      socket.onopen = () => {
+        this.everOpened = true;
+        this.retries = 0;
+        this.state = "open";
+        this.lastMetaKey = JSON.stringify(this.meta());
+        while (this.pendingSends.length) this.send(this.pendingSends.shift());
+      };
+      socket.onmessage = ({ data }) => {
+        if (typeof data !== "string") return;
+        let msg;
+        try {
+          msg = JSON.parse(data);
+        } catch {
+          return;
+        }
+        if (msg.t === "lan-peers" && Array.isArray(msg.peers)) {
+          this.peers = msg.peers.filter((p) => p.id && p.id !== this.id);
+          this.onPeers(this.peers);
+        } else if (msg.t === "lan-signal") {
+          this.onSignal(msg);
+        } else if (msg.t === "lan-join-request") {
+          this.onJoinRequest(msg);
+        }
+      };
+      socket.onclose = (event) => {
+        if (this.socket === socket) this.socket = null;
+        if (this.closed) return;
+        if (!this.everOpened || event.code === 4001 || event.code === 4005) {
+          this.state = "unsupported";
+          this.peers = [];
+          this.onPeers([]);
+          return;
+        }
+        this.state = "connecting";
+        setTimeout(() => this.open(), Math.min(5e3, 500 * 2 ** this.retries));
+        this.retries += 1;
+      };
+      socket.onerror = () => {
+      };
+    }
+    /** Pushes updated presence (name, role, map, free seats) when anything changes. */
+    sync() {
+      if (this.state !== "open") return;
+      const m = this.meta();
+      const key = JSON.stringify(m);
+      if (key === this.lastMetaKey) return;
+      this.lastMetaKey = key;
+      this.send({ t: "lan-update", ...m });
+    }
+    send(message) {
+      if (this.socket?.readyState === WebSocket.OPEN) {
+        try {
+          this.socket.send(JSON.stringify(message));
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      if (!this.closed && this.state !== "unsupported" && this.pendingSends.length < 8) {
+        this.pendingSends.push(message);
+        if (!this.socket) this.open();
+      }
+      return false;
+    }
+    sendSignal(to, kind, payload) {
+      return this.send({ t: "lan-signal", to, kind, ...payload });
+    }
+    requestJoin(hostId) {
+      return this.send({ t: "lan-join-request", to: hostId });
+    }
+    close() {
+      this.closed = true;
+      this.state = "closed";
+      this.peers = [];
+      try {
+        this.socket?.close(1e3, "bye");
+      } catch {
+      }
+      this.socket = null;
+    }
+  };
+
+  // src/net/lan.js
+  var ICE_CONFIG = { iceServers: [] };
+  var ICE_WAIT_MS = 2e3;
+  function waitForIce(pc, timeoutMs = ICE_WAIT_MS) {
+    if (pc.iceGatheringState === "complete") return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        pc.removeEventListener("icegatheringstatechange", onState);
+        pc.removeEventListener("icecandidate", onCandidate);
+        resolve();
+      };
+      const onState = () => {
+        if (pc.iceGatheringState === "complete") finish();
+      };
+      const onCandidate = (event) => {
+        if (event.candidate === null) finish();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      pc.addEventListener("icegatheringstatechange", onState);
+      pc.addEventListener("icecandidate", onCandidate);
+    });
+  }
+  function asUint8(data) {
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    return null;
+  }
+  var LanHost = class {
+    constructor({ onText, onBinary, onChange }) {
+      this.onText = onText;
+      this.onBinary = onBinary;
+      this.onChange = onChange ?? (() => {
+      });
+      this.slots = /* @__PURE__ */ new Map();
+      this.closed = false;
+    }
+    /** Lowest seat (1..MAX_GUESTS) not currently open or in a handshake. */
+    nextFreeSeat() {
+      for (let s = 1; s <= MAX_GUESTS; s += 1) {
+        const slot = this.slots.get(s);
+        if (!slot || slot.state === "closed") return s;
+      }
+      return 0;
+    }
+    /** Any slot currently waiting for a guest's Answer code. */
+    pendingOffer() {
+      for (const slot of this.slots.values()) {
+        if (slot.state === "gathering" || slot.state === "offering" || slot.state === "connecting") return slot;
+      }
+      return null;
+    }
+    async createOffer(seat, mapInfo) {
+      if (this.closed) throw new Error("closed");
+      const targetSeat = seat || this.nextFreeSeat();
+      if (!targetSeat) throw new Error("room_full");
+      this.dropSlot(targetSeat);
+      const pc = new RTCPeerConnection(ICE_CONFIG);
+      const ctrl = pc.createDataChannel("ctrl", { ordered: true });
+      const pkts = pc.createDataChannel("pkts", { ordered: false, maxRetransmits: 0 });
+      pkts.binaryType = "arraybuffer";
+      const slot = { seat: targetSeat, pc, ctrl, pkts, state: "gathering", offerCode: null, announced: false };
+      this.slots.set(targetSeat, slot);
+      this.wireSlot(slot);
+      this.onChange();
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await waitForIce(pc);
+      if (this.slots.get(targetSeat) !== slot || this.closed) return null;
+      const code = await encodeLanOffer({
+        seat: targetSeat,
+        slug: mapInfo?.slug ?? null,
+        horde: Boolean(mapInfo?.horde),
+        guns: mapInfo?.guns ?? "classic",
+        sdp: pc.localDescription.sdp
+      });
+      slot.offerCode = code;
+      slot.state = "offering";
+      this.onChange();
+      return { seat: targetSeat, code };
+    }
+    async acceptAnswer(text) {
+      const decoded = await decodeLanCode(text);
+      if (!decoded || decoded.kind !== "answer") return { ok: false, reason: "bad_answer" };
+      const slot = this.slots.get(decoded.seat);
+      if (!slot || slot.state !== "offering") return { ok: false, reason: "no_pending_offer", seat: decoded.seat };
+      slot.state = "connecting";
+      this.onChange();
+      await slot.pc.setRemoteDescription({ type: "answer", sdp: decoded.sdp });
+      return { ok: true, seat: decoded.seat };
+    }
+    cancelOffer(seat) {
+      const slot = seat ? this.slots.get(seat) : this.pendingOffer();
+      if (slot && slot.state !== "open") this.dropSlot(slot.seat);
+    }
+    wireSlot(slot) {
+      const { seat, pc, ctrl, pkts } = slot;
+      const maybeOpen = () => {
+        if (this.slots.get(seat) !== slot || slot.announced) return;
+        if (ctrl.readyState !== "open" || pkts.readyState !== "open") return;
+        slot.state = "open";
+        slot.offerCode = null;
+        slot.announced = true;
+        this.sendRawText(ctrl, JSON.stringify({ t: "welcome", v: PROTOCOL_VERSION, role: "guest", seat, peer: true }));
+        this.onText(JSON.stringify({ t: "peer", seat, present: true }));
+        this.onChange();
+      };
+      const onDown = () => {
+        if (this.slots.get(seat) !== slot) return;
+        this.dropSlot(seat);
+      };
+      ctrl.onopen = maybeOpen;
+      pkts.onopen = maybeOpen;
+      ctrl.onclose = onDown;
+      pkts.onclose = onDown;
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "failed" || pc.connectionState === "closed") onDown();
+      };
+      ctrl.onmessage = ({ data }) => {
+        if (typeof data !== "string" || this.slots.get(seat) !== slot) return;
+        try {
+          const msg = JSON.parse(data);
+          if (msg && typeof msg === "object") this.onText(JSON.stringify({ ...msg, from: seat }));
+        } catch {
+        }
+      };
+      pkts.onmessage = ({ data }) => {
+        if (this.slots.get(seat) !== slot) return;
+        const bytes = asUint8(data);
+        if (!bytes) return;
+        const packets = decodePackets(bytes);
+        if (!packets?.length) return;
+        const batch = encodeSeatPackets(packets.map((packet) => ({ seat, packet })));
+        this.onBinary(batch.buffer);
+      };
+    }
+    dropSlot(seat) {
+      const slot = this.slots.get(seat);
+      if (!slot) return;
+      this.slots.delete(seat);
+      const wasAnnounced = slot.announced;
+      slot.state = "closed";
+      try {
+        slot.ctrl?.close();
+      } catch {
+      }
+      try {
+        slot.pkts?.close();
+      } catch {
+      }
+      try {
+        slot.pc?.close();
+      } catch {
+      }
+      if (wasAnnounced && !this.closed) this.onText(JSON.stringify({ t: "peer", seat, present: false }));
+      this.onChange();
+    }
+    sendControl(message) {
+      const payload = JSON.stringify(message);
+      if (message.to !== void 0) {
+        const slot = this.slots.get(message.to);
+        if (slot?.state === "open") this.sendRawText(slot.ctrl, payload);
+        return;
+      }
+      for (const slot of this.slots.values()) {
+        if (slot.state === "open") this.sendRawText(slot.ctrl, payload);
+      }
+    }
+    sendHostBatch(arrayBuffer) {
+      const items = decodeSeatPackets(arrayBuffer);
+      if (!items?.length) return;
+      const perSeat = /* @__PURE__ */ new Map();
+      for (const { seat, packet } of items) {
+        if (!perSeat.has(seat)) perSeat.set(seat, []);
+        perSeat.get(seat).push(packet);
+      }
+      for (const [seat, packets] of perSeat) {
+        const slot = this.slots.get(seat);
+        if (slot?.state === "open" && slot.pkts.readyState === "open") {
+          try {
+            slot.pkts.send(encodePackets(packets));
+          } catch {
+          }
+        }
+      }
+    }
+    sendRawText(channel, text) {
+      if (channel?.readyState !== "open") return;
+      try {
+        channel.send(text);
+      } catch {
+      }
+    }
+    close() {
+      this.closed = true;
+      for (const seat of [...this.slots.keys()]) this.dropSlot(seat);
+    }
+  };
+  var LanGuest = class {
+    constructor({ onText, onBinary, onSocket, onChange }) {
+      this.onText = onText;
+      this.onBinary = onBinary;
+      this.onSocket = onSocket;
+      this.onChange = onChange ?? (() => {
+      });
+      this.pc = null;
+      this.ctrl = null;
+      this.pkts = null;
+      this.seat = null;
+      this.answerCode = null;
+      this.state = "idle";
+      this.closed = false;
+    }
+    async acceptOffer(text) {
+      const decoded = await decodeLanCode(text);
+      if (!decoded || decoded.kind !== "offer") return { ok: false, reason: "bad_offer" };
+      this.resetPeer();
+      const pc = new RTCPeerConnection(ICE_CONFIG);
+      this.pc = pc;
+      this.seat = decoded.seat;
+      this.state = "gathering";
+      this.onSocket({ state: "connecting" });
+      this.onChange();
+      const maybeOpen = () => {
+        if (this.pc !== pc || this.state === "open") return;
+        if (this.ctrl?.readyState !== "open" || this.pkts?.readyState !== "open") return;
+        this.state = "open";
+        this.answerCode = null;
+        this.onSocket({ state: "open" });
+        this.onChange();
+      };
+      const onDown = () => {
+        if (this.pc !== pc) return;
+        const wasOpen = this.state === "open";
+        this.resetPeer();
+        if (wasOpen && !this.closed) this.onSocket({ state: "closed", code: 1e3, reason: "LAN peer disconnected" });
+        this.onChange();
+      };
+      pc.ondatachannel = ({ channel }) => {
+        if (channel.label === "ctrl") {
+          this.ctrl = channel;
+          channel.onopen = maybeOpen;
+          channel.onclose = onDown;
+          channel.onmessage = ({ data }) => {
+            if (typeof data === "string" && this.pc === pc) this.onText(data);
+          };
+        } else if (channel.label === "pkts") {
+          this.pkts = channel;
+          channel.binaryType = "arraybuffer";
+          channel.onopen = maybeOpen;
+          channel.onclose = onDown;
+          channel.onmessage = ({ data }) => {
+            if (this.pc !== pc) return;
+            const bytes = asUint8(data);
+            if (!bytes) return;
+            const copy2 = bytes.slice();
+            this.onBinary(copy2.buffer);
+          };
+        }
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "failed" || pc.connectionState === "closed") onDown();
+      };
+      await pc.setRemoteDescription({ type: "offer", sdp: decoded.sdp });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await waitForIce(pc);
+      if (this.pc !== pc || this.closed) return { ok: false, reason: "cancelled" };
+      const code = await encodeLanAnswer({ seat: decoded.seat, sdp: pc.localDescription.sdp });
+      this.answerCode = code;
+      this.state = "answering";
+      this.onChange();
+      return { ok: true, seat: decoded.seat, code };
+    }
+    sendControl(message) {
+      if (this.ctrl?.readyState !== "open") return;
+      try {
+        this.ctrl.send(JSON.stringify(message));
+      } catch {
+      }
+    }
+    sendGuestBatch(arrayBuffer) {
+      if (this.pkts?.readyState !== "open") return;
+      try {
+        this.pkts.send(arrayBuffer);
+      } catch {
+      }
+    }
+    resetPeer() {
+      try {
+        this.ctrl?.close();
+      } catch {
+      }
+      try {
+        this.pkts?.close();
+      } catch {
+      }
+      try {
+        this.pc?.close();
+      } catch {
+      }
+      this.pc = null;
+      this.ctrl = null;
+      this.pkts = null;
+      this.answerCode = null;
+      this.state = "closed";
+    }
+    close() {
+      this.closed = true;
+      this.resetPeer();
+    }
+  };
+
   // src/net/pump.js
   function startPump(session, onControl2) {
-    const url = URL.createObjectURL(new Blob(['(() => {\n  // relay/src/protocol.js\n  var PROTOCOL_VERSION = 3;\n  var ROLES = Object.freeze(["host", "guest"]);\n  var RELAY_MESSAGE_TYPES = Object.freeze(["welcome", "peer", "error"]);\n  var MAX_GUESTS = 3;\n  var MAX_TEXT_BYTES = 4096;\n  var MAX_BINARY_BYTES = 65536;\n  var MAX_PACKET_BYTES = 1264;\n  function relaySocketUrl(relayBase, room, role, guestId) {\n    const url = new URL(relayBase);\n    url.protocol = url.protocol === "http:" || url.protocol === "ws:" ? "ws:" : "wss:";\n    url.pathname = `/v1/rooms/${encodeURIComponent(room)}`;\n    url.search = `?role=${role}&v=${PROTOCOL_VERSION}${role === "guest" ? `&id=${guestId}` : ""}`;\n    return url.toString();\n  }\n  var BATCH_VERSION = 1;\n  var KIND_PACKETS = 1;\n  var KIND_SEAT_PACKETS = 2;\n  function writeBatch(kind, items, seatOf, packetOf) {\n    const header = kind === KIND_SEAT_PACKETS ? 3 : 2;\n    let size = 4;\n    for (const item of items) size += header + packetOf(item).byteLength;\n    if (items.length > 65535 || size > MAX_BINARY_BYTES) throw new RangeError("packet batch too large");\n    const out = new Uint8Array(size);\n    const view = new DataView(out.buffer);\n    out[0] = BATCH_VERSION;\n    out[1] = kind;\n    view.setUint16(2, items.length, true);\n    let at = 4;\n    for (const item of items) {\n      const packet = packetOf(item);\n      if (packet.byteLength > MAX_PACKET_BYTES) throw new RangeError("packet too large");\n      if (kind === KIND_SEAT_PACKETS) out[at++] = seatOf(item);\n      view.setUint16(at, packet.byteLength, true);\n      out.set(packet, at + 2);\n      at += 2 + packet.byteLength;\n    }\n    return out;\n  }\n  function readBatch(kind, data) {\n    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);\n    if (bytes.byteLength < 4 || bytes[0] !== BATCH_VERSION || bytes[1] !== kind) return null;\n    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);\n    const count = view.getUint16(2, true);\n    const items = [];\n    let at = 4;\n    for (let i = 0; i < count; i += 1) {\n      let seat = 0;\n      if (kind === KIND_SEAT_PACKETS) {\n        if (at + 1 > bytes.byteLength) return null;\n        seat = bytes[at++];\n        if (seat < 1 || seat > MAX_GUESTS) return null;\n      }\n      if (at + 2 > bytes.byteLength) return null;\n      const length = view.getUint16(at, true);\n      at += 2;\n      if (length > MAX_PACKET_BYTES || at + length > bytes.byteLength) return null;\n      items.push({ seat, packet: bytes.subarray(at, at + length) });\n      at += length;\n    }\n    return at === bytes.byteLength ? items : null;\n  }\n  var encodePackets = (packets) => writeBatch(KIND_PACKETS, packets, null, (p) => p);\n  var decodePackets = (data) => readBatch(KIND_PACKETS, data)?.map((item) => item.packet) ?? null;\n  var encodeSeatPackets = (items) => writeBatch(KIND_SEAT_PACKETS, items, (i) => i.seat, (i) => i.packet);\n  var decodeSeatPackets = (data) => readBatch(KIND_SEAT_PACKETS, data);\n  function parseControl(text) {\n    if (typeof text !== "string" || text.length > MAX_TEXT_BYTES) return null;\n    let value;\n    try {\n      value = JSON.parse(text);\n    } catch {\n      return null;\n    }\n    const ok = value && typeof value === "object" && !Array.isArray(value) && typeof value.t === "string" && value.t.length <= 32;\n    return ok ? value : null;\n  }\n\n  // src/net/queues.js\n  var QueueReader = class {\n    constructor(buffer, loopback, base, { consume = false } = {}) {\n      this.i32 = new Int32Array(buffer);\n      this.u8 = new Uint8Array(buffer);\n      this.lb = loopback;\n      this.base = base;\n      this.readIndex = base + loopback.offGet >> 2;\n      this.writeIndex = base + loopback.offSend >> 2;\n      this.consume = consume;\n      this.cursor = Atomics.load(this.i32, this.writeIndex);\n      this.lost = 0;\n    }\n    /** Forgets everything written so far. */\n    skip() {\n      this.cursor = Atomics.load(this.i32, this.writeIndex);\n      if (this.consume) Atomics.store(this.i32, this.readIndex, this.cursor);\n    }\n    /** New packets since the last call. Slots the engine overwrote before we got to them count as lost. */\n    poll(out = []) {\n      const { slots, slotSize, offLen, dataMax } = this.lb;\n      let written = Atomics.load(this.i32, this.writeIndex);\n      if (written - this.cursor > slots - 1) {\n        this.lost += written - (slots - 1) - this.cursor;\n        this.cursor = written - (slots - 1);\n      }\n      while (this.cursor < written) {\n        const slot = this.base + (this.cursor & slots - 1) * slotSize;\n        const length = this.i32[slot + offLen >> 2];\n        const packet = length > 0 && length <= dataMax ? this.u8.slice(slot, slot + length) : null;\n        written = Atomics.load(this.i32, this.writeIndex);\n        if (written - this.cursor > slots - 1) this.lost += 1;\n        else if (packet) out.push(packet);\n        this.cursor += 1;\n      }\n      if (this.consume) Atomics.store(this.i32, this.readIndex, this.cursor);\n      return out;\n    }\n  };\n  var QueueWriter = class {\n    constructor(buffer, loopback, base) {\n      this.i32 = new Int32Array(buffer);\n      this.u8 = new Uint8Array(buffer);\n      this.lb = loopback;\n      this.base = base;\n      this.readIndex = base + loopback.offGet >> 2;\n      this.writeIndex = base + loopback.offSend >> 2;\n    }\n    hasRoom() {\n      return Atomics.load(this.i32, this.writeIndex) - Atomics.load(this.i32, this.readIndex) < this.lb.slots - 1;\n    }\n    /** False, without writing, when the engine has not caught up yet; the caller retries later. */\n    push(packet, port) {\n      const { slots, slotSize, offLen, offPort, dataMax } = this.lb;\n      if (packet.byteLength === 0 || packet.byteLength > dataMax) return true;\n      if (!this.hasRoom()) return false;\n      const written = Atomics.load(this.i32, this.writeIndex);\n      const slot = this.base + (written & slots - 1) * slotSize;\n      this.u8.set(packet, slot);\n      Atomics.store(this.i32, slot + offLen >> 2, packet.byteLength);\n      Atomics.store(this.i32, slot + offPort >> 2, port);\n      Atomics.add(this.i32, this.writeIndex, 1);\n      return true;\n    }\n  };\n  function connectionlessCommand(packet) {\n    if (packet.byteLength < 5 || packet[0] !== 255 || packet[1] !== 255 || packet[2] !== 255 || packet[3] !== 255) return null;\n    let end = 4;\n    while (end < packet.byteLength && end < 64 && packet[end] !== 0 && packet[end] !== 32 && packet[end] !== 10) end += 1;\n    return String.fromCharCode(...packet.subarray(4, end));\n  }\n\n  // src/net/pump-worker.js\n  var POLL_MS = 1;\n  var FLUSH_MS = 4;\n  var INBOX_LIMIT = 512;\n  var PING_MS = 2e3;\n  var state = {\n    role: null,\n    url: null,\n    socket: null,\n    closed: false,\n    retries: 0,\n    readers: [],\n    writer: null,\n    ports: {},\n    reading: false,\n    injecting: false,\n    dropUntilConnect: false,\n    dropCommands: [],\n    inbox: [],\n    outbox: [],\n    lastFlush: 0,\n    looping: false,\n    stats: { packetsOut: 0, packetsIn: 0, bytesOut: 0, bytesIn: 0, framesOut: 0, framesIn: 0, dropped: 0, lost: 0, rtt: null, rtts: {} }\n  };\n  var hosting = () => state.role === "host";\n  var post = (message) => self.postMessage(message);\n  self.onmessage = ({ data: message }) => {\n    switch (message.type) {\n      case "connect":\n        state.role = message.role;\n        state.url = relaySocketUrl(message.relay, message.room, message.role, message.guestId);\n        open();\n        loop();\n        break;\n      case "attach":\n        state.readers = message.reads.map(({ seat, base }) => ({ seat, queue: new QueueReader(message.buffer, message.loopback, base, { consume: true }) }));\n        state.writer = new QueueWriter(message.buffer, message.loopback, message.writeBase);\n        state.ports = message.ports;\n        state.reading = Boolean(message.reading);\n        state.injecting = Boolean(message.injecting);\n        state.dropCommands = message.dropCommands ?? [];\n        break;\n      case "read":\n        for (const { queue } of state.readers) queue.skip();\n        state.dropUntilConnect = Boolean(message.dropUntilConnect);\n        state.reading = true;\n        break;\n      case "inject":\n        state.injecting = Boolean(message.on);\n        if (message.clearInbox) state.inbox.length = 0;\n        break;\n      case "send":\n        sendText(message.message);\n        break;\n      case "close":\n        state.closed = true;\n        try {\n          state.socket?.close(1e3, "bye");\n        } catch {\n        }\n        break;\n    }\n  };\n  function open() {\n    if (state.closed) return;\n    let socket;\n    try {\n      socket = new WebSocket(state.url);\n    } catch (error) {\n      post({ type: "socket", state: "error", reason: String(error?.message ?? error) });\n      retry();\n      return;\n    }\n    socket.binaryType = "arraybuffer";\n    state.socket = socket;\n    post({ type: "socket", state: "connecting" });\n    socket.onopen = () => {\n      state.retries = 0;\n      post({ type: "socket", state: "open" });\n    };\n    socket.onmessage = ({ data }) => typeof data === "string" ? onText(data) : onBinary(data);\n    socket.onclose = (event) => {\n      if (state.socket === socket) state.socket = null;\n      post({ type: "socket", state: "closed", code: event.code, reason: event.reason });\n      if (event.code === 4001 || event.code === 4004) state.closed = true;\n      else if (event.code === 4005) setTimeout(open, 6e4);\n      else retry();\n    };\n    socket.onerror = () => {\n    };\n  }\n  function retry() {\n    if (state.closed) return;\n    setTimeout(open, Math.min(5e3, 250 * 2 ** state.retries));\n    state.retries += 1;\n  }\n  function onBinary(data) {\n    const items = hosting() ? decodeSeatPackets(data) : decodePackets(data)?.map((packet) => ({ seat: 0, packet }));\n    if (!items) return;\n    state.stats.framesIn += 1;\n    for (const item of items) {\n      state.stats.packetsIn += 1;\n      state.stats.bytesIn += item.packet.byteLength;\n      const command = connectionlessCommand(item.packet);\n      if (command && state.dropCommands.includes(command)) continue;\n      state.inbox.push(item);\n    }\n    if (state.inbox.length > INBOX_LIMIT) {\n      state.stats.dropped += state.inbox.length - INBOX_LIMIT;\n      state.inbox.splice(0, state.inbox.length - INBOX_LIMIT);\n    }\n    pump();\n  }\n  function onText(text) {\n    const message = parseControl(text);\n    if (!message) return;\n    if (message.t === "ping") {\n      sendText(hosting() ? { t: "pong", ts: message.ts, to: message.from } : { t: "pong", ts: message.ts });\n    } else if (message.t === "pong") {\n      if (typeof message.ts !== "number") return;\n      const rtt = Math.max(0, performance.now() - message.ts);\n      if (hosting()) {\n        if (Number.isInteger(message.from)) state.stats.rtts[message.from] = rtt;\n        state.stats.rtt = Math.max(0, ...Object.values(state.stats.rtts));\n      } else {\n        state.stats.rtt = rtt;\n      }\n    } else {\n      post({ type: "control", message });\n    }\n  }\n  function sendText(message) {\n    if (state.socket?.readyState !== WebSocket.OPEN) return false;\n    state.socket.send(JSON.stringify(message));\n    return true;\n  }\n  function flush(now) {\n    if (!state.outbox.length) return;\n    const socket = state.socket;\n    if (socket?.readyState !== WebSocket.OPEN) {\n      state.stats.dropped += state.outbox.length;\n    } else {\n      const seats = hosting();\n      const perPacket = seats ? 3 : 2;\n      let batch = [];\n      let size = 4;\n      const send = () => {\n        if (!batch.length) return;\n        socket.send(seats ? encodeSeatPackets(batch) : encodePackets(batch.map((item) => item.packet)));\n        state.stats.framesOut += 1;\n        batch = [];\n        size = 4;\n      };\n      for (const item of state.outbox) {\n        const bytes = perPacket + item.packet.byteLength;\n        if (size + bytes > MAX_BINARY_BYTES) send();\n        batch.push(item);\n        size += bytes;\n        state.stats.packetsOut += 1;\n        state.stats.bytesOut += item.packet.byteLength;\n      }\n      send();\n    }\n    state.outbox.length = 0;\n    state.lastFlush = now;\n  }\n  function pump() {\n    const now = performance.now();\n    if (state.reading) {\n      let lost = 0;\n      for (const { seat, queue } of state.readers) {\n        let packets = queue.poll([]);\n        lost += queue.lost;\n        if (state.dropUntilConnect && packets.length) {\n          const first = packets.findIndex((packet) => connectionlessCommand(packet) === "connect");\n          packets = first < 0 ? [] : packets.slice(first);\n          if (first >= 0) state.dropUntilConnect = false;\n        }\n        for (const packet of packets) state.outbox.push({ seat, packet });\n      }\n      state.stats.lost = lost;\n    }\n    if (state.outbox.length && now - state.lastFlush >= FLUSH_MS) flush(now);\n    if (state.writer && state.injecting) {\n      while (state.inbox.length && state.writer.push(state.inbox[0].packet, state.ports[state.inbox[0].seat] ?? 0)) state.inbox.shift();\n    }\n  }\n  async function loop() {\n    if (state.looping) return;\n    state.looping = true;\n    const tick = new Int32Array(new SharedArrayBuffer(4));\n    let lastPing = 0;\n    let lastStats = 0;\n    while (!state.closed) {\n      pump();\n      const now = performance.now();\n      if (now - lastPing >= PING_MS) {\n        lastPing = now;\n        sendText({ t: "ping", ts: now });\n      }\n      if (now - lastStats >= 1e3) {\n        lastStats = now;\n        post({ type: "stats", stats: { ...state.stats, rtts: { ...state.stats.rtts }, inbox: state.inbox.length } });\n      }\n      const wait = Atomics.waitAsync ? Atomics.waitAsync(tick, 0, 0, POLL_MS) : null;\n      if (wait?.async) await wait.value;\n      else await new Promise((resolve) => setTimeout(resolve, POLL_MS));\n    }\n  }\n})();\n'], { type: "text/javascript" }));
+    const url = URL.createObjectURL(new Blob(['(() => {\n  // relay/src/protocol.js\n  var PROTOCOL_VERSION = 3;\n  var ROLES = Object.freeze(["host", "guest"]);\n  var RELAY_MESSAGE_TYPES = Object.freeze(["welcome", "peer", "error"]);\n  var MAX_GUESTS = 3;\n  var MAX_TEXT_BYTES = 4096;\n  var MAX_BINARY_BYTES = 65536;\n  var MAX_PACKET_BYTES = 1264;\n  function relaySocketUrl(relayBase, room, role, guestId) {\n    const url = new URL(relayBase);\n    url.protocol = url.protocol === "http:" || url.protocol === "ws:" ? "ws:" : "wss:";\n    url.pathname = `/v1/rooms/${encodeURIComponent(room)}`;\n    url.search = `?role=${role}&v=${PROTOCOL_VERSION}${role === "guest" ? `&id=${guestId}` : ""}`;\n    return url.toString();\n  }\n  var BATCH_VERSION = 1;\n  var KIND_PACKETS = 1;\n  var KIND_SEAT_PACKETS = 2;\n  function writeBatch(kind, items, seatOf, packetOf) {\n    const header = kind === KIND_SEAT_PACKETS ? 3 : 2;\n    let size = 4;\n    for (const item of items) size += header + packetOf(item).byteLength;\n    if (items.length > 65535 || size > MAX_BINARY_BYTES) throw new RangeError("packet batch too large");\n    const out = new Uint8Array(size);\n    const view = new DataView(out.buffer);\n    out[0] = BATCH_VERSION;\n    out[1] = kind;\n    view.setUint16(2, items.length, true);\n    let at = 4;\n    for (const item of items) {\n      const packet = packetOf(item);\n      if (packet.byteLength > MAX_PACKET_BYTES) throw new RangeError("packet too large");\n      if (kind === KIND_SEAT_PACKETS) out[at++] = seatOf(item);\n      view.setUint16(at, packet.byteLength, true);\n      out.set(packet, at + 2);\n      at += 2 + packet.byteLength;\n    }\n    return out;\n  }\n  function readBatch(kind, data) {\n    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);\n    if (bytes.byteLength < 4 || bytes[0] !== BATCH_VERSION || bytes[1] !== kind) return null;\n    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);\n    const count = view.getUint16(2, true);\n    const items = [];\n    let at = 4;\n    for (let i = 0; i < count; i += 1) {\n      let seat = 0;\n      if (kind === KIND_SEAT_PACKETS) {\n        if (at + 1 > bytes.byteLength) return null;\n        seat = bytes[at++];\n        if (seat < 1 || seat > MAX_GUESTS) return null;\n      }\n      if (at + 2 > bytes.byteLength) return null;\n      const length = view.getUint16(at, true);\n      at += 2;\n      if (length > MAX_PACKET_BYTES || at + length > bytes.byteLength) return null;\n      items.push({ seat, packet: bytes.subarray(at, at + length) });\n      at += length;\n    }\n    return at === bytes.byteLength ? items : null;\n  }\n  var encodePackets = (packets) => writeBatch(KIND_PACKETS, packets, null, (p) => p);\n  var decodePackets = (data) => readBatch(KIND_PACKETS, data)?.map((item) => item.packet) ?? null;\n  var encodeSeatPackets = (items) => writeBatch(KIND_SEAT_PACKETS, items, (i) => i.seat, (i) => i.packet);\n  var decodeSeatPackets = (data) => readBatch(KIND_SEAT_PACKETS, data);\n  function parseControl(text) {\n    if (typeof text !== "string" || text.length > MAX_TEXT_BYTES) return null;\n    let value;\n    try {\n      value = JSON.parse(text);\n    } catch {\n      return null;\n    }\n    const ok = value && typeof value === "object" && !Array.isArray(value) && typeof value.t === "string" && value.t.length <= 32;\n    return ok ? value : null;\n  }\n\n  // src/net/queues.js\n  var QueueReader = class {\n    constructor(buffer, loopback, base, { consume = false } = {}) {\n      this.i32 = new Int32Array(buffer);\n      this.u8 = new Uint8Array(buffer);\n      this.lb = loopback;\n      this.base = base;\n      this.readIndex = base + loopback.offGet >> 2;\n      this.writeIndex = base + loopback.offSend >> 2;\n      this.consume = consume;\n      this.cursor = Atomics.load(this.i32, this.writeIndex);\n      this.lost = 0;\n    }\n    /** Forgets everything written so far. */\n    skip() {\n      this.cursor = Atomics.load(this.i32, this.writeIndex);\n      if (this.consume) Atomics.store(this.i32, this.readIndex, this.cursor);\n    }\n    /** New packets since the last call. Slots the engine overwrote before we got to them count as lost. */\n    poll(out = []) {\n      const { slots, slotSize, offLen, dataMax } = this.lb;\n      let written = Atomics.load(this.i32, this.writeIndex);\n      if (written - this.cursor > slots - 1) {\n        this.lost += written - (slots - 1) - this.cursor;\n        this.cursor = written - (slots - 1);\n      }\n      while (this.cursor < written) {\n        const slot = this.base + (this.cursor & slots - 1) * slotSize;\n        const length = this.i32[slot + offLen >> 2];\n        const packet = length > 0 && length <= dataMax ? this.u8.slice(slot, slot + length) : null;\n        written = Atomics.load(this.i32, this.writeIndex);\n        if (written - this.cursor > slots - 1) this.lost += 1;\n        else if (packet) out.push(packet);\n        this.cursor += 1;\n      }\n      if (this.consume) Atomics.store(this.i32, this.readIndex, this.cursor);\n      return out;\n    }\n  };\n  var QueueWriter = class {\n    constructor(buffer, loopback, base) {\n      this.i32 = new Int32Array(buffer);\n      this.u8 = new Uint8Array(buffer);\n      this.lb = loopback;\n      this.base = base;\n      this.readIndex = base + loopback.offGet >> 2;\n      this.writeIndex = base + loopback.offSend >> 2;\n    }\n    hasRoom() {\n      return Atomics.load(this.i32, this.writeIndex) - Atomics.load(this.i32, this.readIndex) < this.lb.slots - 1;\n    }\n    /** False, without writing, when the engine has not caught up yet; the caller retries later. */\n    push(packet, port) {\n      const { slots, slotSize, offLen, offPort, dataMax } = this.lb;\n      if (packet.byteLength === 0 || packet.byteLength > dataMax) return true;\n      if (!this.hasRoom()) return false;\n      const written = Atomics.load(this.i32, this.writeIndex);\n      const slot = this.base + (written & slots - 1) * slotSize;\n      this.u8.set(packet, slot);\n      Atomics.store(this.i32, slot + offLen >> 2, packet.byteLength);\n      Atomics.store(this.i32, slot + offPort >> 2, port);\n      Atomics.add(this.i32, this.writeIndex, 1);\n      return true;\n    }\n  };\n  function connectionlessCommand(packet) {\n    if (packet.byteLength < 5 || packet[0] !== 255 || packet[1] !== 255 || packet[2] !== 255 || packet[3] !== 255) return null;\n    let end = 4;\n    while (end < packet.byteLength && end < 64 && packet[end] !== 0 && packet[end] !== 32 && packet[end] !== 10) end += 1;\n    return String.fromCharCode(...packet.subarray(4, end));\n  }\n\n  // src/net/pump-worker.js\n  var POLL_MS = 1;\n  var FLUSH_MS = 4;\n  var INBOX_LIMIT = 512;\n  var PING_MS = 2e3;\n  var state = {\n    role: null,\n    lan: false,\n    url: null,\n    socket: null,\n    closed: false,\n    retries: 0,\n    readers: [],\n    writer: null,\n    ports: {},\n    reading: false,\n    injecting: false,\n    dropUntilConnect: false,\n    dropCommands: [],\n    inbox: [],\n    outbox: [],\n    lastFlush: 0,\n    looping: false,\n    stats: { packetsOut: 0, packetsIn: 0, bytesOut: 0, bytesIn: 0, framesOut: 0, framesIn: 0, dropped: 0, lost: 0, rtt: null, rtts: {} }\n  };\n  var hosting = () => state.role === "host";\n  var post = (message) => self.postMessage(message);\n  self.onmessage = ({ data: message }) => {\n    switch (message.type) {\n      case "connect":\n        state.role = message.role;\n        state.lan = false;\n        state.url = relaySocketUrl(message.relay, message.room, message.role, message.guestId);\n        open();\n        loop();\n        break;\n      case "connect-lan":\n        state.role = message.role;\n        state.lan = true;\n        loop();\n        break;\n      case "rx-bin":\n        onBinary(message.data);\n        break;\n      case "rx-text":\n        onText(message.text);\n        break;\n      case "attach":\n        state.readers = message.reads.map(({ seat, base }) => ({ seat, queue: new QueueReader(message.buffer, message.loopback, base, { consume: true }) }));\n        state.writer = new QueueWriter(message.buffer, message.loopback, message.writeBase);\n        state.ports = message.ports;\n        state.reading = Boolean(message.reading);\n        state.injecting = Boolean(message.injecting);\n        state.dropCommands = message.dropCommands ?? [];\n        break;\n      case "read":\n        for (const { queue } of state.readers) queue.skip();\n        state.dropUntilConnect = Boolean(message.dropUntilConnect);\n        state.reading = true;\n        break;\n      case "inject":\n        state.injecting = Boolean(message.on);\n        if (message.clearInbox) state.inbox.length = 0;\n        break;\n      case "send":\n        sendText(message.message);\n        break;\n      case "close":\n        state.closed = true;\n        try {\n          state.socket?.close(1e3, "bye");\n        } catch {\n        }\n        break;\n    }\n  };\n  function open() {\n    if (state.closed) return;\n    let socket;\n    try {\n      socket = new WebSocket(state.url);\n    } catch (error) {\n      post({ type: "socket", state: "error", reason: String(error?.message ?? error) });\n      retry();\n      return;\n    }\n    socket.binaryType = "arraybuffer";\n    state.socket = socket;\n    post({ type: "socket", state: "connecting" });\n    socket.onopen = () => {\n      state.retries = 0;\n      post({ type: "socket", state: "open" });\n    };\n    socket.onmessage = ({ data }) => typeof data === "string" ? onText(data) : onBinary(data);\n    socket.onclose = (event) => {\n      if (state.socket === socket) state.socket = null;\n      post({ type: "socket", state: "closed", code: event.code, reason: event.reason });\n      if (event.code === 4001 || event.code === 4004) state.closed = true;\n      else if (event.code === 4005) setTimeout(open, 6e4);\n      else retry();\n    };\n    socket.onerror = () => {\n    };\n  }\n  function retry() {\n    if (state.closed) return;\n    setTimeout(open, Math.min(5e3, 250 * 2 ** state.retries));\n    state.retries += 1;\n  }\n  function onBinary(data) {\n    const items = hosting() ? decodeSeatPackets(data) : decodePackets(data)?.map((packet) => ({ seat: 0, packet }));\n    if (!items) return;\n    state.stats.framesIn += 1;\n    for (const item of items) {\n      state.stats.packetsIn += 1;\n      state.stats.bytesIn += item.packet.byteLength;\n      const command = connectionlessCommand(item.packet);\n      if (command && state.dropCommands.includes(command)) continue;\n      state.inbox.push(item);\n    }\n    if (state.inbox.length > INBOX_LIMIT) {\n      state.stats.dropped += state.inbox.length - INBOX_LIMIT;\n      state.inbox.splice(0, state.inbox.length - INBOX_LIMIT);\n    }\n    pump();\n  }\n  function onText(text) {\n    const message = parseControl(text);\n    if (!message) return;\n    if (message.t === "ping") {\n      sendText(hosting() ? { t: "pong", ts: message.ts, to: message.from } : { t: "pong", ts: message.ts });\n    } else if (message.t === "pong") {\n      if (typeof message.ts !== "number") return;\n      const rtt = Math.max(0, performance.now() - message.ts);\n      if (hosting()) {\n        if (Number.isInteger(message.from)) state.stats.rtts[message.from] = rtt;\n        state.stats.rtt = Math.max(0, ...Object.values(state.stats.rtts));\n      } else {\n        state.stats.rtt = rtt;\n      }\n    } else {\n      post({ type: "control", message });\n    }\n  }\n  function sendText(message) {\n    if (state.lan) {\n      post({ type: "tx-text", message });\n      return true;\n    }\n    if (state.socket?.readyState !== WebSocket.OPEN) return false;\n    state.socket.send(JSON.stringify(message));\n    return true;\n  }\n  function flush(now) {\n    if (!state.outbox.length) return;\n    const socket = state.socket;\n    if (!state.lan && socket?.readyState !== WebSocket.OPEN) {\n      state.stats.dropped += state.outbox.length;\n    } else {\n      const seats = hosting();\n      const perPacket = seats ? 3 : 2;\n      let batch = [];\n      let size = 4;\n      const send = () => {\n        if (!batch.length) return;\n        const encoded = seats ? encodeSeatPackets(batch) : encodePackets(batch.map((item) => item.packet));\n        if (state.lan) self.postMessage({ type: "tx-bin", data: encoded.buffer }, [encoded.buffer]);\n        else socket.send(encoded);\n        state.stats.framesOut += 1;\n        batch = [];\n        size = 4;\n      };\n      for (const item of state.outbox) {\n        const bytes = perPacket + item.packet.byteLength;\n        if (size + bytes > MAX_BINARY_BYTES) send();\n        batch.push(item);\n        size += bytes;\n        state.stats.packetsOut += 1;\n        state.stats.bytesOut += item.packet.byteLength;\n      }\n      send();\n    }\n    state.outbox.length = 0;\n    state.lastFlush = now;\n  }\n  function pump() {\n    const now = performance.now();\n    if (state.reading) {\n      let lost = 0;\n      for (const { seat, queue } of state.readers) {\n        let packets = queue.poll([]);\n        lost += queue.lost;\n        if (state.dropUntilConnect && packets.length) {\n          const first = packets.findIndex((packet) => connectionlessCommand(packet) === "connect");\n          packets = first < 0 ? [] : packets.slice(first);\n          if (first >= 0) state.dropUntilConnect = false;\n        }\n        for (const packet of packets) state.outbox.push({ seat, packet });\n      }\n      state.stats.lost = lost;\n    }\n    if (state.outbox.length && now - state.lastFlush >= FLUSH_MS) flush(now);\n    if (state.writer && state.injecting) {\n      while (state.inbox.length && state.writer.push(state.inbox[0].packet, state.ports[state.inbox[0].seat] ?? 0)) state.inbox.shift();\n    }\n  }\n  async function loop() {\n    if (state.looping) return;\n    state.looping = true;\n    const tick = new Int32Array(new SharedArrayBuffer(4));\n    let lastPing = 0;\n    let lastStats = 0;\n    while (!state.closed) {\n      pump();\n      const now = performance.now();\n      if (now - lastPing >= PING_MS) {\n        lastPing = now;\n        sendText({ t: "ping", ts: now });\n      }\n      if (now - lastStats >= 1e3) {\n        lastStats = now;\n        post({ type: "stats", stats: { ...state.stats, rtts: { ...state.stats.rtts }, inbox: state.inbox.length } });\n      }\n      const wait = Atomics.waitAsync ? Atomics.waitAsync(tick, 0, 0, POLL_MS) : null;\n      if (wait?.async) await wait.value;\n      else await new Promise((resolve) => setTimeout(resolve, POLL_MS));\n    }\n  }\n})();\n'], { type: "text/javascript" }));
     const worker = new Worker(url, { name: "bo1-coop-pump" });
+    let lan = null;
+    if (session.lan) {
+      const onText = (text) => worker.postMessage({ type: "rx-text", text });
+      const onBinary = (buffer) => worker.postMessage({ type: "rx-bin", data: buffer }, [buffer]);
+      if (session.mode === "host") {
+        lan = new LanHost({ onText, onBinary });
+        session.lanPeer = lan;
+        session.onSocket({ state: "open" });
+        onControl2(session, { t: "welcome", v: PROTOCOL_VERSION, role: "host", guests: [] });
+      } else {
+        lan = new LanGuest({ onText, onBinary, onSocket: (msg) => session.onSocket(msg) });
+        session.lanPeer = lan;
+      }
+    }
     worker.onmessage = ({ data: message }) => {
       if (message.type === "socket") session.onSocket(message);
       else if (message.type === "control") onControl2(session, message.message);
       else if (message.type === "stats") session.stats = message.stats;
+      else if (message.type === "tx-text" && lan) lan.sendControl(message.message);
+      else if (message.type === "tx-bin" && lan) {
+        if (session.mode === "host") lan.sendHostBatch(message.data);
+        else lan.sendGuestBatch(message.data);
+      }
     };
     worker.onerror = (event) => session.fail("workerFailed", event.message);
-    worker.postMessage({ type: "connect", relay: session.relay, room: session.room, role: session.mode, guestId: session.guestId });
+    if (session.lan) {
+      worker.postMessage({ type: "connect-lan", role: session.mode });
+    } else {
+      worker.postMessage({ type: "connect", relay: session.relay, room: session.room, role: session.mode, guestId: session.guestId });
+    }
     return worker;
   }
   function send(session, message) {
@@ -857,7 +1491,45 @@
       relayGuide: "Create my relay",
       relayPitch: "Co-op runs through a relay. The shared one is free but small: a few hours of play a day for everyone together, and it runs out when many people play. Your own relay is free too, takes 5 minutes to create, and is only for your group.",
       relayPitchHost: "You are on the shared relay, which can run out on busy days. With your own (free, 5 minutes) your group never waits.",
-      relayHaveOne: "I already have one"
+      relayHaveOne: "I already have one",
+      lanTagline: "LAN Direct · No Server",
+      lanIntro: "Play zombies directly over your local Wi-Fi or Ethernet — no server, no account, ~1 ms ping. Up to 4 players.",
+      lanHost: "Host LAN (No Server)",
+      lanJoinLabel: "Join a LAN host",
+      lanJoinPlaceholder: "Paste Host Offer Code (LANO1-…)",
+      lanJoin: "Join LAN",
+      lanDirectTitle: "LAN Direct (No Server)",
+      lanPickMapFirst: "Pick a map in the game menu first. Once the map loads, click Add LAN Player to connect friends directly over LAN.",
+      lanAddPlayer: (n) => `Add LAN Player (Player ${n})`,
+      lanGathering: "Preparing local LAN connection…",
+      lanOfferTitle: (n) => `Step 1 · Send Offer to Player ${n}`,
+      lanCopyOffer: "Copy Offer Code",
+      lanAnswerInputLabel: "Step 2 · Paste Player's Answer Code",
+      lanAnswerPlaceholder: "Paste Answer Code (LANA1-…)",
+      lanConnect: "Connect",
+      lanConnecting: "Connecting directly over LAN…",
+      lanGuestAnswerTitle: "Send Answer Code to Host",
+      lanGuestAnswerHelp: "Copy this code and send it back to the Host so they can complete the direct LAN link.",
+      lanCopyAnswer: "Copy Answer Code",
+      lanGuestPasteTitle: "Paste Host Offer Code to connect",
+      lanBadOffer: "That is not a valid LAN Offer Code (it starts with LANO1-).",
+      lanBadAnswer: "That is not a valid LAN Answer Code (it starts with LANA1-), or it does not match the current pending player.",
+      lanNoMap: "The host must pick a map before generating a LAN Offer Code.",
+      lanStorageError: "Could not save the LAN code in this browser tab.",
+      lanTransport: "LAN Direct (WebRTC)",
+      lanConnected: "Direct P2P",
+      lanNearbyHosts: "Same Wi-Fi · LAN Games",
+      lanNearbyPlayers: "Same Wi-Fi · Invite",
+      lanInviteBtn: (name) => `Invite ${name}`,
+      lanJoinNearbyBtn: (name, map) => `Join ${name}${map ? ` (${map})` : ""}`,
+      lanInviteFrom: (name, map) => `${name} invited you to play ${map || "Zombies"} over LAN.`,
+      lanAccept: "Accept",
+      lanDecline: "Decline",
+      lanInviteSent: "LAN invite sent! Waiting for them to accept…",
+      lanRequestingJoin: "Connecting to LAN host on your Wi-Fi…",
+      lanAnonymous: "Player on Wi-Fi",
+      lanHostShort: "Host LAN",
+      joinPlaceholderAny: "Room code, link, or LAN code"
     },
     pt: {
       tagline: "até 4 jogadores",
@@ -973,7 +1645,45 @@
       relayGuide: "Criar meu relay",
       relayPitch: "O co-op passa por um relay. O compartilhado é grátis, mas pequeno: algumas horas de jogo por dia para todo mundo junto, e acaba quando muita gente joga. O seu próprio relay também é grátis, leva 5 minutos para criar e é só do seu grupo.",
       relayPitchHost: "Você está no relay compartilhado, que pode acabar nos dias cheios. Com o seu (grátis, 5 minutos) o seu grupo nunca espera.",
-      relayHaveOne: "Já tenho um"
+      relayHaveOne: "Já tenho um",
+      lanTagline: "LAN Direto · Sem Servidor",
+      lanIntro: "Jogue zombies direto pela sua rede local (Wi-Fi ou cabo) — sem servidor, sem conta, ~1 ms de ping. Até 4 jogadores.",
+      lanHost: "Hospedar LAN (Sem Servidor)",
+      lanJoinLabel: "Entrar em um host LAN",
+      lanJoinPlaceholder: "Cole o código de Oferta (LANO1-…)",
+      lanJoin: "Entrar LAN",
+      lanDirectTitle: "LAN Direto (Sem Servidor)",
+      lanPickMapFirst: "Escolha um mapa no menu do jogo primeiro. Assim que o mapa abrir, clique em Adicionar Jogador LAN.",
+      lanAddPlayer: (n) => `Adicionar Jogador LAN (Jogador ${n})`,
+      lanGathering: "Preparando conexão LAN local…",
+      lanOfferTitle: (n) => `Passo 1 · Envie a Oferta ao Jogador ${n}`,
+      lanCopyOffer: "Copiar Oferta",
+      lanAnswerInputLabel: "Passo 2 · Cole a Resposta do Jogador",
+      lanAnswerPlaceholder: "Cole a Resposta (LANA1-…)",
+      lanConnect: "Conectar",
+      lanConnecting: "Conectando direto pela LAN…",
+      lanGuestAnswerTitle: "Envie a Resposta para o Host",
+      lanGuestAnswerHelp: "Copie este código e mande de volta para o Host completar a conexão LAN direta.",
+      lanCopyAnswer: "Copiar Resposta",
+      lanGuestPasteTitle: "Cole a Oferta do Host para conectar",
+      lanBadOffer: "Isso não é um código de Oferta LAN válido (começa com LANO1-).",
+      lanBadAnswer: "Isso não é um código de Resposta LAN válido (começa com LANA1-) ou não corresponde ao jogador pendente.",
+      lanNoMap: "O host precisa escolher um mapa antes de gerar a Oferta LAN.",
+      lanStorageError: "Não foi possível salvar o código LAN nesta aba.",
+      lanTransport: "LAN Direto (WebRTC)",
+      lanConnected: "P2P Direto",
+      lanNearbyHosts: "Mesmo Wi-Fi · Partidas LAN",
+      lanNearbyPlayers: "Mesmo Wi-Fi · Convidar",
+      lanInviteBtn: (name) => `Convidar ${name}`,
+      lanJoinNearbyBtn: (name, map) => `Entrar: ${name}${map ? ` (${map})` : ""}`,
+      lanInviteFrom: (name, map) => `${name} convidou você para jogar ${map || "Zombies"} em LAN.`,
+      lanAccept: "Aceitar",
+      lanDecline: "Recusar",
+      lanInviteSent: "Convite LAN enviado! Esperando aceitar…",
+      lanRequestingJoin: "Conectando ao host LAN no seu Wi-Fi…",
+      lanAnonymous: "Jogador no Wi-Fi",
+      lanHostShort: "Hospedar LAN",
+      joinPlaceholderAny: "Código, link ou código LAN"
     }
   };
   var T = STRINGS[LANG];
@@ -1038,15 +1748,22 @@
   // src/session/session.js
   var VERSION = "2.2.2";
   var AIM_LEVELS = 10;
+  var LAN_ROOM = "0000-0000-0000-0000";
   function createSession(search = location.search) {
     const params = new URLSearchParams(search);
-    const room = normalizeRoomCode(params.get("coopRoom") ?? params.get("room") ?? "");
+    const lan = params.get("coopLan") === "1";
+    const room = normalizeRoomCode(params.get("coopRoom") ?? params.get("room") ?? "") ?? (lan ? LAN_ROOM : null);
     const wanted = params.get("coop");
     const relayOverride = params.get("coopRelay");
     const session = {
       version: VERSION,
       /** "host", "guest", or null when playing solo. */
       mode: room && wanted === "host" ? "host" : room && wanted === "join" ? "guest" : null,
+      lan,
+      lanPeer: null,
+      lanDiscovery: null,
+      lanPeers: [],
+      lanInvite: null,
       room,
       relay: pickRelay(relayOverride),
       relayParam: relayOverride && isLoopback(relayOverride) ? `&coopRelay=${encodeURIComponent(relayOverride)}` : "",
@@ -1103,6 +1820,7 @@
       showSettings: false,
       copiedLinkAt: 0,
       copiedCodeAt: 0,
+      copiedLanAt: 0,
       log: []
     };
     session.note = (text) => {
@@ -1268,6 +1986,7 @@
   var SPOT_STEP = 16;
   var guestQport = (seat) => 1e3 + 1e4 * (seat - 1) + 1 + Math.floor(Math.random() * 9999);
   function followHostMap(session) {
+    if (session.lan) return;
     const info = session.hostInfo;
     if (!info?.slug || session.engine) return;
     const guns = info.guns === "cs" ? "cs" : "classic";
@@ -1276,7 +1995,7 @@
     go(`${BASE}${info.slug}?coop=join&coopRoom=${session.room}&mode=single&guns=${guns}${info.horde ? "&horde=1" : ""}${session.relayParam}`);
   }
   async function prepareGuest(session, Module, args) {
-    const info = await until(() => session.hostInfo?.zone ? session.hostInfo : null, 3e4);
+    const info = await until(() => session.hostInfo?.zone ? session.hostInfo : null, session.lan ? 3e5 : 3e4);
     if (!info) throw new Error("hostNoAnswer");
     if (info.hash && info.hash !== session.hash) throw new Error("versionMismatch");
     const zone = devmapZone(args);
@@ -2973,43 +3692,126 @@ button.act.tiny { padding: 5px 6px; font-size: 11.5px; font-weight: 600; }
       players: roster.map((p) => ({ n: p.n, on: CONNECTED.includes(p.status) })),
       texts: [session.paused ? T.chip.paused : ping, ...session.gamepad?.status === "active" ? ["🎮"] : []]
     };
-    return { chip, tagline: `${T.room} ${session.room}`, blocks, compact: playing && !session.error, pill };
+    return { chip, tagline: session.lan ? T.lanTagline : `${T.room} ${session.room}`, blocks, compact: playing && !session.error, pill };
   }
   function soloView(session, blocks, playing) {
+    if (session.lanInvite) {
+      const inv = session.lanInvite;
+      const who = cleanName(inv.fromName) || T.lanAnonymous;
+      const map = inv.slug ? MAP_NAMES[inv.slug] ?? inv.slug : null;
+      blocks.push({
+        kind: "callout",
+        tone: "ok",
+        text: T.lanInviteFrom(who, map),
+        buttons: [
+          { act: "lanAcceptInvite", label: T.lanAccept, style: "primary" },
+          { act: "lanDeclineInvite", label: T.lanDecline, style: "ghost" }
+        ]
+      });
+    }
+    const nearbyHosts = (session.lanPeers ?? []).filter((p) => p.role === "host" && p.slug && p.freeSeats > 0);
+    if (nearbyHosts.length) {
+      blocks.push({ kind: "label", text: T.lanNearbyHosts });
+      for (const h of nearbyHosts) {
+        const who = cleanName(h.name) || T.lanAnonymous;
+        const map = MAP_NAMES[h.slug] ?? h.slug;
+        blocks.push({ kind: "buttons", buttons: [{ act: "lanJoinNearby", arg: h.id, label: T.lanJoinNearbyBtn(who, map), style: "primary" }] });
+      }
+    }
     blocks.push({ kind: "text", cls: "muted", text: T.intro });
-    blocks.push({ kind: "buttons", buttons: [{ act: "host", label: T.host, style: "primary" }] });
-    blocks.push({ kind: "input", label: T.joinLabel, field: "join", placeholder: T.joinPlaceholder, act: "join", button: T.join });
+    blocks.push({
+      kind: "buttons",
+      buttons: [
+        { act: "host", label: T.host, style: "primary" },
+        { act: "hostLan", label: T.lanHostShort }
+      ]
+    });
+    blocks.push({ kind: "input", label: T.joinLabel, field: "join", placeholder: T.joinPlaceholderAny, act: "join", button: T.join });
     if (onSharedRelay(session)) blocks.push({ kind: "callout", tone: "info", text: T.relayPitch, buttons: relayButtons() });
     if (session.engine) blocks.push(funSection(session));
     blocks.push(settingsSection(session, false));
     const pill = session.gamepad?.status === "active" ? { texts: ["🎮"] } : null;
     return { chip: { text: T.chip.solo }, tagline: T.tagline, blocks, compact: playing && !session.error && !session.notice, pill };
   }
+  function lanCodePreview(code) {
+    if (!code) return "";
+    return code.length > 26 ? `${code.slice(0, 14)}…${code.slice(-8)}` : code;
+  }
+  function lanHostBlocks(session, blocks, freeSeats, mapSlug) {
+    const peer = session.lanPeer;
+    const pending = peer?.pendingOffer?.();
+    if (!mapSlug) {
+      blocks.push({ kind: "callout", tone: "info", text: T.lanPickMapFirst });
+      return;
+    }
+    if (!pending) {
+      const nextSeat = peer?.nextFreeSeat?.() ?? 0;
+      if (nextSeat && freeSeats > 0) {
+        const nearbyIdle = (session.lanPeers ?? []).filter((p) => p.role !== "host");
+        if (nearbyIdle.length) {
+          blocks.push({ kind: "label", text: T.lanNearbyPlayers });
+          for (const p of nearbyIdle) {
+            const who = cleanName(p.name) || T.lanAnonymous;
+            blocks.push({ kind: "buttons", buttons: [{ act: "lanInvitePeer", arg: p.id, label: T.lanInviteBtn(who), style: "primary" }] });
+          }
+        }
+        blocks.push({ kind: "buttons", buttons: [{ act: "lanAddPlayer", label: T.lanAddPlayer(nextSeat + 1), style: nearbyIdle.length ? "" : "primary" }] });
+      }
+      return;
+    }
+    if (pending.state === "gathering") {
+      blocks.push({ kind: "callout", tone: "wait", text: T.lanGathering });
+      return;
+    }
+    if (pending.state === "offering") {
+      const copied = Date.now() - session.copiedLanAt < COPIED_MS;
+      blocks.push({
+        kind: "room",
+        label: T.lanOfferTitle(pending.seat + 1),
+        aside: T.lanDirectTitle,
+        code: lanCodePreview(pending.offerCode),
+        buttons: [
+          { act: "lanCopyOffer", label: copied ? T.copied : T.lanCopyOffer, style: copied ? "done" : "primary" },
+          { act: "lanCancelOffer", label: T.cancel, style: "ghost" }
+        ]
+      });
+      blocks.push({ kind: "input", label: T.lanAnswerInputLabel, field: "lanAnswer", placeholder: T.lanAnswerPlaceholder, act: "lanAcceptAnswer", button: T.lanConnect, style: "primary" });
+      return;
+    }
+    if (pending.state === "connecting") {
+      blocks.push({ kind: "callout", tone: "wait", text: T.lanConnecting, buttons: [{ act: "lanCancelOffer", label: T.cancel, style: "ghost" }] });
+    }
+  }
   function hostSection(session, blocks, roster, screen2) {
     const freeSeats = roster.filter((p) => p.status === "free").length;
     const onTheWay = roster.some((p) => !p.host && ON_THE_WAY.includes(p.status));
+    const mapSlug = MAP_SLUGS[session.zone ?? currentZone()] ?? currentSlug();
     const mapOpen = Boolean(session.engine) || screen2 === "loading" || screen2 === "download";
     const step2 = screen2 === "playing" ? 3 : screen2 === "ready" ? 2 : mapOpen ? 1 : 0;
-    const linkCopied = Date.now() - session.copiedLinkAt < COPIED_MS;
-    const codeCopied = Date.now() - session.copiedCodeAt < COPIED_MS;
-    blocks.push({
-      kind: "room",
-      label: T.room,
-      aside: T.inviteAside(freeSeats),
-      code: session.room,
-      buttons: [
-        { act: "copyLink", label: linkCopied ? T.copied : T.copy, style: linkCopied ? "done" : "primary" },
-        { act: "copyCode", label: codeCopied ? T.copied : T.copyCode, style: codeCopied ? "done" : "" }
-      ]
-    });
+    if (session.lan) {
+      lanHostBlocks(session, blocks, freeSeats, mapSlug);
+    } else {
+      const linkCopied = Date.now() - session.copiedLinkAt < COPIED_MS;
+      const codeCopied = Date.now() - session.copiedCodeAt < COPIED_MS;
+      blocks.push({
+        kind: "room",
+        label: T.room,
+        aside: T.inviteAside(freeSeats),
+        code: session.room,
+        buttons: [
+          { act: "copyLink", label: linkCopied ? T.copied : T.copy, style: linkCopied ? "done" : "primary" },
+          { act: "copyCode", label: codeCopied ? T.copied : T.copyCode, style: codeCopied ? "done" : "" }
+        ]
+      });
+    }
     blocks.push({ kind: "steps", steps: T.stepsHost, current: step2 });
-    if (!mapOpen) blocks.push({ kind: "callout", tone: "info", text: T.pickMap });
+    if (!mapOpen && !session.lan) blocks.push({ kind: "callout", tone: "info", text: T.pickMap });
     else if (session.gate) blocks.push({ kind: "callout", tone: "wait", text: T.gate, buttons: [{ act: "startNow", label: T.startNow }] });
     else if (screen2 === "ready" && !onTheWay && roster.some((p) => !p.host && p.status === "ready")) blocks.push({ kind: "callout", tone: "ok", text: T.allIn });
     else if (onTheWay && screen2 === "playing") blocks.push({ kind: "callout", tone: "info", text: T.latecomers });
     if (session.paused) blocks.push({ kind: "callout", tone: "wait", text: session.menuOpen ? T.pausedYou : T.pausedBy });
-    if (onSharedRelay(session) && screen2 !== "playing") blocks.push({ kind: "callout", tone: "info", text: T.relayPitchHost, buttons: relayButtons() });
-    blocks.push(mapBlock(MAP_SLUGS[session.zone ?? currentZone()] ?? null, currentHorde(), T.mapSubHost));
+    if (!session.lan && onSharedRelay(session) && screen2 !== "playing") blocks.push({ kind: "callout", tone: "info", text: T.relayPitchHost, buttons: relayButtons() });
+    blocks.push(mapBlock(mapSlug ?? null, currentHorde(), T.mapSubHost));
     if (session.error) return { text: T.chip.error, tone: "bad" };
     if (session.paused) return { text: T.chip.paused, tone: "wait" };
     return screen2 === "playing" ? { text: T.chip.ingame, tone: "ok live" } : { text: T.chip.hosting, tone: "wait live" };
@@ -3023,8 +3825,26 @@ button.act.tiny { padding: 5px 6px; font-size: 11.5px; font-weight: 600; }
     let step2 = GUEST_STEP[phase] ?? session.lastStep ?? 0;
     if (phase === "joining-room" && session.hostInfo?.slug) step2 = 1;
     if (!failed) session.lastStep = step2;
-    if (session.inviteRelay && session.inviteRelay !== session.relay) {
+    if (!session.lan && session.inviteRelay && session.inviteRelay !== session.relay) {
       blocks.push({ kind: "callout", tone: "wait", text: T.otherRelay(new URL(session.inviteRelay).hostname), buttons: [{ act: "useInviteRelay", label: T.useRelay, style: "primary" }] });
+    }
+    if (session.lan) {
+      const peer = session.lanPeer;
+      if (peer?.state === "gathering") {
+        blocks.push({ kind: "callout", tone: "wait", text: T.lanGathering });
+      } else if (peer?.state === "answering" && peer.answerCode) {
+        const copied = Date.now() - session.copiedLanAt < COPIED_MS;
+        blocks.push({
+          kind: "room",
+          label: T.lanGuestAnswerTitle,
+          aside: T.lanDirectTitle,
+          code: lanCodePreview(peer.answerCode),
+          buttons: [{ act: "lanCopyAnswer", label: copied ? T.copied : T.lanCopyAnswer, style: copied ? "done" : "primary" }]
+        });
+        blocks.push({ kind: "callout", tone: "info", text: T.lanGuestAnswerHelp });
+      } else if (!peer || peer.state === "idle" || peer.state === "closed") {
+        blocks.push({ kind: "input", label: T.lanGuestPasteTitle, field: "joinLan", placeholder: T.lanJoinPlaceholder, act: "joinLan", button: T.lanJoin });
+      }
     }
     blocks.push({ kind: "steps", steps: T.stepsGuest, current: step2, fail: failed });
     const onHostMap = session.hostInfo?.slug && currentSlug() === session.hostInfo.slug;
@@ -3098,14 +3918,19 @@ button.act.tiny { padding: 5px 6px; font-size: 11.5px; font-weight: 600; }
   function settingsSection(session, inRoom) {
     const blocks = [{ kind: "input", label: T.yourName, field: "name", placeholder: T.namePlaceholder, act: "saveName", button: T.save, value: session.name, maxLength: 16 }];
     if (inRoom) {
-      const items = [
+      const items = session.lan ? [
+        [T.connection, T.lanTransport],
+        [T.ping, session.stats?.rtt != null ? `${Math.round(session.stats.rtt)} ms` : "–"]
+      ] : [
         [T.relay, T.relayState[session.socket] ?? T.relayState.idle, session.socket === "open" ? "" : "error"],
         [T.ping, session.stats?.rtt != null ? `${Math.round(session.stats.rtt)} ms` : "–"]
       ];
       if (session.stats?.lost) items.push([T.dropped, String(session.stats.lost)]);
       blocks.push({ kind: "kv", items });
     }
-    blocks.push(...controllerBlocks(session), ...relayBlocks(session), { kind: "credits", text: T.credits });
+    blocks.push(...controllerBlocks(session));
+    if (!session.lan) blocks.push(...relayBlocks(session));
+    blocks.push({ kind: "credits", text: T.credits });
     return { kind: "section", title: T.settings, act: "settings", open: session.showSettings, blocks };
   }
   function controllerBlocks(session) {
@@ -3180,6 +4005,8 @@ button.act.tiny { padding: 5px 6px; font-size: 11.5px; font-weight: 600; }
   var TICK_MS = 50;
   var LANG_QUERY = LANG === "pt" ? "?lang=pt#" : "#";
   var USAGE_REFRESH_MS = 6e5;
+  var LAN_OFFER_KEY = "bo1coop:lanOffer";
+  var LAN_HOST_ID_KEY = "bo1coop:lanHostId";
   if (!window.__bo1Coop) start();
   function start() {
     followMovedSite();
@@ -3209,15 +4036,19 @@ button.act.tiny { padding: 5px 6px; font-size: 11.5px; font-weight: 600; }
       });
       session.gamepad.start();
     }
-    const refreshUsage = () => fetch(`${session.relay}/usage`).then((r) => r.ok ? r.json() : null).then((usage) => session.usage = Number.isFinite(usage?.fraction) ? usage : null).catch(() => session.usage = null);
-    refreshUsage();
-    setInterval(refreshUsage, USAGE_REFRESH_MS);
-    checkForUpdate(session);
+    if (!session.lan) {
+      const refreshUsage = () => fetch(`${session.relay}/usage`).then((r) => r.ok ? r.json() : null).then((usage) => session.usage = Number.isFinite(usage?.fraction) ? usage : null).catch(() => session.usage = null);
+      refreshUsage();
+      setInterval(refreshUsage, USAGE_REFRESH_MS);
+      checkForUpdate(session);
+    }
+    if (!session.mode || session.lan) startLanDiscovery(session);
     if (session.mode) {
       if (session.mode === "guest") session.guestId = guestIdFor(session.room);
       session.phase = session.mode === "host" ? "hosting" : "joining-room";
       session.pump = startPump(session, onControl);
       if (session.mode === "host") holdStart(session, card.host);
+      if (session.lan && session.mode === "guest") consumePendingLanOffer(session);
     }
     setInterval(() => tick(session), TICK_MS);
   }
@@ -3226,6 +4057,14 @@ button.act.tiny { padding: 5px 6px; font-size: 11.5px; font-weight: 600; }
       if (session.mode === "host") hostTick(session);
       else if (session.mode === "guest") guestTick(session);
       if (session.mode) reportHidden(session);
+      if (session.lanDiscovery) {
+        if (session.lan && session.mode === "guest" && session.lanPeer?.state === "open") {
+          session.lanDiscovery.close();
+          session.lanDiscovery = null;
+        } else {
+          session.lanDiscovery.sync();
+        }
+      }
       funTick(session);
     } catch (error) {
       session.error = error.message;
@@ -3247,10 +4086,180 @@ button.act.tiny { padding: 5px 6px; font-size: 11.5px; font-weight: 600; }
     saveSetting("relay", relay);
     location.reload();
   };
+  function startLanDiscovery(session) {
+    const discovery = new LanDiscovery({
+      relay: session.relay,
+      id: lanPeerId(),
+      meta: () => {
+        const slug = MAP_SLUGS[session.zone ?? currentZone()] ?? currentSlug();
+        const freeSeats = session.lan && session.mode === "host" && session.lanPeer ? Math.max(0, 3 - [...session.lanPeer.slots.values()].filter((s) => s.state === "open").length) : 0;
+        return {
+          name: session.name,
+          role: session.lan && session.mode === "host" && slug ? "host" : "idle",
+          slug,
+          horde: currentHorde(),
+          guns: currentGuns(),
+          freeSeats
+        };
+      },
+      onPeers: (peers) => {
+        session.lanPeers = peers;
+      },
+      onJoinRequest: async (msg) => {
+        if (!session.lan || session.mode !== "host" || !session.lanPeer) return;
+        const slug = MAP_SLUGS[session.zone ?? currentZone()] ?? currentSlug();
+        if (!slug) return;
+        try {
+          const res = await session.lanPeer.createOffer(null, { slug, horde: currentHorde(), guns: currentGuns() });
+          if (res?.code) discovery.sendSignal(msg.from, "offer", { code: res.code, slug, horde: currentHorde(), guns: currentGuns(), autoAccept: true });
+        } catch (error) {
+          session.note(`LAN auto-offer failed: ${error.message}`);
+        }
+      },
+      onSignal: async (msg) => {
+        if (msg.kind === "offer" && typeof msg.code === "string") {
+          if (msg.autoAccept) {
+            await openLanOffer(session, msg.code, msg.from);
+          } else if (!session.mode) {
+            session.lanInvite = { from: msg.from, fromName: msg.fromName || "", code: msg.code, slug: msg.slug ?? null, horde: Boolean(msg.horde), guns: msg.guns ?? "classic" };
+          }
+        } else if (msg.kind === "answer" && typeof msg.code === "string" && session.lan && session.mode === "host") {
+          const res = await session.lanPeer?.acceptAnswer(msg.code);
+          if (res?.ok) session.note(`LAN auto-connected seat ${res.seat}`);
+        }
+      }
+    });
+    session.lanDiscovery = discovery;
+    discovery.start();
+  }
+  async function openLanOffer(session, text, hostPeerId = null) {
+    session.notice = null;
+    const cleaned = cleanLanCode(text ?? "");
+    const decoded = await decodeLanCode(cleaned);
+    if (!decoded || decoded.kind !== "offer") {
+      session.notice = T.lanBadOffer;
+      return;
+    }
+    if (!decoded.slug) {
+      session.notice = T.lanNoMap;
+      return;
+    }
+    const samePage = session.lan && session.mode === "guest" && currentSlug() === decoded.slug && currentHorde() === Boolean(decoded.horde) && currentGuns() === decoded.guns;
+    if (samePage && session.lanPeer) {
+      const res = await session.lanPeer.acceptOffer(cleaned);
+      if (!res?.ok) session.notice = T.lanBadOffer;
+      else if (hostPeerId && res.code) session.lanDiscovery?.sendSignal(hostPeerId, "answer", { code: res.code });
+      return;
+    }
+    try {
+      sessionStorage.setItem(LAN_OFFER_KEY, cleaned);
+      if (hostPeerId) sessionStorage.setItem(LAN_HOST_ID_KEY, hostPeerId);
+      else sessionStorage.removeItem(LAN_HOST_ID_KEY);
+    } catch {
+      session.notice = T.lanStorageError;
+      return;
+    }
+    go(`${BASE}${decoded.slug}?coop=join&coopRoom=${LAN_ROOM}&coopLan=1&mode=single&guns=${decoded.guns}${decoded.horde ? "&horde=1" : ""}${session.relayParam}`);
+  }
+  function consumePendingLanOffer(session) {
+    let saved;
+    let hostId;
+    try {
+      saved = sessionStorage.getItem(LAN_OFFER_KEY);
+      hostId = sessionStorage.getItem(LAN_HOST_ID_KEY);
+      if (saved) sessionStorage.removeItem(LAN_OFFER_KEY);
+      if (hostId) sessionStorage.removeItem(LAN_HOST_ID_KEY);
+    } catch {
+      return;
+    }
+    if (!saved || !session.lanPeer) return;
+    session.lanPeer.acceptOffer(saved).then((res) => {
+      if (!res?.ok) session.notice = T.lanBadOffer;
+      else {
+        session.note(`LAN answer ready for seat ${res.seat}`);
+        if (hostId && res.code) session.lanDiscovery?.sendSignal(hostId, "answer", { code: res.code });
+      }
+    }).catch((error) => {
+      session.notice = String(error?.message ?? error);
+    });
+  }
   function actions(session) {
     return {
+      hostLan: () => {
+        const slug = currentSlug();
+        if (slug) {
+          go(`${BASE}${slug}?coop=host&coopRoom=${LAN_ROOM}&coopLan=1&mode=single&guns=${currentGuns()}${currentHorde() ? "&horde=1" : ""}${session.relayParam}`);
+        } else {
+          go(landingUrl(`coop=host&coopRoom=${LAN_ROOM}&coopLan=1${session.relayParam}`));
+        }
+      },
+      joinLan: (text) => openLanOffer(session, text),
+      lanJoinNearby: (hostId) => {
+        session.notice = T.lanRequestingJoin;
+        session.lanDiscovery?.requestJoin(hostId);
+      },
+      lanInvitePeer: async (peerId) => {
+        session.notice = null;
+        const slug = MAP_SLUGS[session.zone ?? currentZone()] ?? currentSlug();
+        if (!slug) {
+          session.notice = T.lanPickMapFirst;
+          return;
+        }
+        try {
+          const res = await session.lanPeer?.createOffer(null, { slug, horde: currentHorde(), guns: currentGuns() });
+          if (res?.code) {
+            session.lanDiscovery?.sendSignal(peerId, "offer", { code: res.code, slug, horde: currentHorde(), guns: currentGuns() });
+            session.notice = T.lanInviteSent;
+          }
+        } catch (error) {
+          session.notice = String(error?.message ?? error);
+        }
+      },
+      lanAcceptInvite: async () => {
+        const invite = session.lanInvite;
+        session.lanInvite = null;
+        if (invite?.code) await openLanOffer(session, invite.code, invite.from);
+      },
+      lanDeclineInvite: () => {
+        session.lanInvite = null;
+      },
+      lanAddPlayer: async () => {
+        session.notice = null;
+        const slug = MAP_SLUGS[session.zone ?? currentZone()] ?? currentSlug();
+        if (!slug) {
+          session.notice = T.lanPickMapFirst;
+          return;
+        }
+        try {
+          await session.lanPeer?.createOffer(null, { slug, horde: currentHorde(), guns: currentGuns() });
+        } catch (error) {
+          session.notice = String(error?.message ?? error);
+        }
+      },
+      lanCopyOffer: () => {
+        const code = session.lanPeer?.pendingOffer()?.offerCode;
+        if (code) copy(session, code, "copiedLanAt");
+      },
+      lanCancelOffer: () => {
+        session.notice = null;
+        session.lanPeer?.cancelOffer();
+      },
+      lanAcceptAnswer: async (text) => {
+        session.notice = null;
+        const res = await session.lanPeer?.acceptAnswer(text ?? "");
+        if (!res?.ok) session.notice = T.lanBadAnswer;
+        else session.note(`LAN answer accepted for seat ${res.seat}`);
+      },
+      lanCopyAnswer: () => {
+        const code = session.lanPeer?.answerCode;
+        if (code) copy(session, code, "copiedLanAt");
+      },
       host: () => go(landingUrl(`coop=host&coopRoom=${createRoomCode()}${session.relayParam}`)),
       join: (text) => {
+        if (isLanOffer(text)) {
+          openLanOffer(session, text);
+          return;
+        }
         const code = normalizeRoomCode(text);
         if (code) go(landingUrl(`coop=join&coopRoom=${code}${session.relayParam}`));
         else session.notice = T.notRoomCode;
@@ -3258,6 +4267,8 @@ button.act.tiny { padding: 5px 6px; font-size: 11.5px; font-weight: 600; }
       copyLink: () => copy(session, inviteLink(session), "copiedLinkAt"),
       copyCode: () => copy(session, session.room, "copiedCodeAt"),
       leave: () => {
+        session.lanDiscovery?.close();
+        session.lanPeer?.close();
         session.pump?.postMessage({ type: "close" });
         go(location.pathname);
       },

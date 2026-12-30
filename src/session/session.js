@@ -7,11 +7,13 @@ import { cleanName, readSetting } from "../util/settings.js";
 
 export const VERSION = "2.2.2";
 export const AIM_LEVELS = 10;
+export const LAN_ROOM = "0000-0000-0000-0000";
 
 export function createSession(search = location.search) {
   const params = new URLSearchParams(search);
+  const lan = params.get("coopLan") === "1";
   // "room" in links from before vel.gg had its own co-op (which reads ?room= too); keepSinglePlayer() renames it.
-  const room = normalizeRoomCode(params.get("coopRoom") ?? params.get("room") ?? "");
+  const room = normalizeRoomCode(params.get("coopRoom") ?? params.get("room") ?? "") ?? (lan ? LAN_ROOM : null);
   const wanted = params.get("coop");
   const relayOverride = params.get("coopRelay");
 
@@ -19,6 +21,11 @@ export function createSession(search = location.search) {
     version: VERSION,
     /** "host", "guest", or null when playing solo. */
     mode: room && wanted === "host" ? "host" : room && wanted === "join" ? "guest" : null,
+    lan,
+    lanPeer: null,
+    lanDiscovery: null,
+    lanPeers: [],
+    lanInvite: null,
     room,
     relay: pickRelay(relayOverride),
     relayParam: relayOverride && isLoopback(relayOverride) ? `&coopRelay=${encodeURIComponent(relayOverride)}` : "",
@@ -72,6 +79,7 @@ export function createSession(search = location.search) {
     showSettings: false,
     copiedLinkAt: 0,
     copiedCodeAt: 0,
+    copiedLanAt: 0,
     log: [],
   };
 
